@@ -1,0 +1,235 @@
+import json
+import re
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "SKILL.md"
+SPEC = ROOT / "references" / "spec-v1.md"
+SCORING = ROOT / "references" / "scoring.md"
+REPORT = ROOT / "templates" / "report.md"
+PUBLICATION_RULES = ROOT / "references" / "publication-rules.md"
+FIXTURES = ROOT / "tests" / "fixtures" / "claim-cases.json"
+
+
+def read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+class SkillContractTests(unittest.TestCase):
+    def test_frontmatter_has_only_supported_keys(self):
+        text = read(SKILL)
+        match = re.match(r"\A---\n(.*?)\n---\n", text, re.DOTALL)
+        self.assertIsNotNone(match, "SKILL.md must start with YAML frontmatter")
+
+        keys = []
+        values = {}
+        for line in match.group(1).splitlines():
+            key, separator, value = line.partition(":")
+            self.assertTrue(separator, f"Malformed frontmatter line: {line}")
+            keys.append(key.strip())
+            values[key.strip()] = value.strip()
+
+        self.assertEqual(keys, ["name", "description"])
+        self.assertEqual(values["name"], "b2b-case-review")
+        self.assertTrue(
+            values["description"].startswith('"')
+            and values["description"].endswith('"'),
+            "Description must be quoted because it contains a colon",
+        )
+
+    def test_referenced_resources_exist(self):
+        skill_text = read(SKILL)
+        resource_refs = set(
+            re.findall(r"`((?:references|templates)/[^`]+\.md)`", skill_text)
+        )
+        self.assertGreaterEqual(len(resource_refs), 7)
+        missing = sorted(path for path in resource_refs if not (ROOT / path).is_file())
+        self.assertEqual(missing, [])
+
+    def test_package_contains_no_user_specific_absolute_paths(self):
+        offenders = []
+        user_root_marker = "/" + "Users/"
+        for path in ROOT.rglob("*"):
+            if path.is_file() and path.suffix in {".md", ".yaml", ".json", ".py"}:
+                if user_root_marker in read(path):
+                    offenders.append(str(path.relative_to(ROOT)))
+        self.assertEqual(offenders, [])
+
+    def test_embedded_editorial_rules_are_preserved(self):
+        rules = read(PUBLICATION_RULES)
+        required_fragments = [
+            "PUB-01 | Реальное внедрение российской компании",
+            "формат «Иностранный опыт»",
+            "PUB-02 | Материал полезен принимающим решения представителям среднего или крупного бизнеса",
+            "PUB-05 | Роли Сбера и партнёров описаны точно",
+            "PUB-16 | Длина соответствует задаче; ориентир 4–8 тыс. знаков",
+            "PUB-19 | Тема и продуктовые приоритеты сверены с актуальным редакционным планом",
+        ]
+        for fragment in required_fragments:
+            self.assertIn(fragment, rules)
+
+    def test_v1_has_one_review_mode(self):
+        spec_text = read(SPEC)
+        self.assertIn("Первая версия имеет один режим — `review`.", spec_text)
+        self.assertNotRegex(spec_text, r"(?m)^###?\s+.*(?:quick-check|recheck)")
+
+    def test_claim_support_statuses_are_exact(self):
+        spec_text = read(SPEC)
+        section = spec_text.split("## 6. Статусы поддержки", 1)[1].split(
+            "## 7. Уровни замечаний", 1
+        )[0]
+        expected = {"SUPPORTED", "PARTIALLY_SUPPORTED", "UNSUPPORTED"}
+        found = set(re.findall(r"(?m)^\| `([A-Z_]+)` \|", section))
+        self.assertEqual(found, expected)
+
+    def test_report_has_exactly_ten_numbered_sections(self):
+        headings = re.findall(r"(?m)^## (\d+)\. ", read(REPORT))
+        self.assertEqual(headings, [str(number) for number in range(1, 11)])
+
+    def test_report_has_source_registry_but_no_page_audit(self):
+        report_text = read(REPORT)
+        self.assertIn("### Реестр источников", report_text)
+        prohibited = [
+            "CMS",
+            "structured data",
+            "Open Graph",
+            "canonical",
+            "robots",
+            "noindex",
+            "sitemap",
+        ]
+        for term in prohibited:
+            self.assertNotIn(term, report_text)
+
+    def test_scoring_weights_sum_to_one_hundred(self):
+        scoring_text = read(SCORING)
+        section = scoring_text.split("## Сумма", 1)[1].split(
+            "## Граничные правила", 1
+        )[0]
+        rows = []
+        for line in section.splitlines():
+            if not line.startswith("|"):
+                continue
+            cells = [
+                cell.strip().strip("*")
+                for cell in line.strip().strip("|").split("|")
+            ]
+            if len(cells) == 2 and cells[1].isdigit():
+                rows.append((cells[0], cells[1]))
+        self.assertIn(("Всего", "100"), rows)
+
+        category_weights = [
+            int(value)
+            for label, value in rows
+            if label.strip() != "Всего"
+        ]
+        self.assertEqual(category_weights, [40, 20, 15, 10, 15])
+        self.assertEqual(sum(category_weights), 100)
+
+    def test_control_example_uses_canonical_report(self):
+        example = read(ROOT / "examples" / "shop-global-review.md")
+        headings = re.findall(r"(?m)^## (\d+)\. ", example)
+        self.assertEqual(headings, [str(number) for number in range(1, 11)])
+        self.assertIn("`REVISION_REQUIRED`", example)
+        self.assertIn("| **Итоговый балл** | **60** | **100** |", example)
+        self.assertIn("### Расчёт по подкритериям", example)
+
+    def test_control_example_score_is_reproducible(self):
+        example = read(ROOT / "examples" / "shop-global-review.md")
+        detail = example.split("### Расчёт по подкритериям", 1)[1].split(
+            "## 4. Квалификация", 1
+        )[0]
+
+        points = []
+        for line in detail.splitlines():
+            if not line.startswith("|"):
+                continue
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) != 6 or not re.fullmatch(r"\d+(?:,\d+)?", cells[4]):
+                continue
+            points.append(float(cells[4].replace(",", ".")))
+
+        self.assertEqual(len(points), 29)
+        self.assertEqual(sum(points), 59.5)
+        self.assertEqual(round(sum(points)), 60)
+
+    def test_control_example_tracks_protected_names_and_gates(self):
+        example = read(ROOT / "examples" / "shop-global-review.md")
+        self.assertRegex(
+            example,
+            r"\| LANG-10 \| TERMINOLOGY \| `Line` .* \| нет \| высокая \|",
+        )
+        self.assertIn("5 открытых `HUMAN_GATE`", example)
+        open_gates = re.findall(
+            r"(?m)^\| GATE-\d+ \|.*\| `OPEN` \|$",
+            example,
+        )
+        self.assertEqual(len(open_gates), 5)
+        self.assertNotIn("Связанные страницы российских продуктов", example)
+
+    def test_claim_fixtures_cover_boundary_cases(self):
+        cases = json.loads(read(FIXTURES))
+        ids = [case["id"] for case in cases]
+        self.assertEqual(len(ids), len(set(ids)))
+
+        required = {
+            "absolute_time_supported",
+            "reduction_without_baseline",
+            "traffic_not_reliability",
+            "product_docs_not_client_outcome",
+            "single_case_not_market_trend",
+            "broken_public_link",
+            "source_behind_auth",
+            "missing_approval_does_not_block_review",
+            "bare_claim_inside_case",
+        }
+        self.assertTrue(required.issubset(ids))
+
+        support_statuses = {
+            None,
+            "SUPPORTED",
+            "PARTIALLY_SUPPORTED",
+            "UNSUPPORTED",
+        }
+        content_statuses = {
+            "READY",
+            "READY_WITH_NOTES",
+            "REVISION_REQUIRED",
+            "BLOCKED_BY_INPUT",
+        }
+        for case in cases:
+            self.assertIn(case["expected_support"], support_statuses)
+            if case["expected_support"] is None:
+                self.assertEqual(case["input_status"], "BLOCKED")
+                self.assertEqual(
+                    case["expected_content_status"],
+                    "BLOCKED_BY_INPUT",
+                )
+            self.assertIn(case["expected_content_status"], content_statuses)
+            self.assertIn(
+                case["expected_approval_status"],
+                {"CONFIRMED", "UNCONFIRMED", "OWNER_DECISION_REQUIRED"},
+            )
+            self.assertTrue(case["reason"])
+
+        by_id = {case["id"]: case for case in cases}
+        self.assertEqual(
+            by_id["broken_public_link"]["expected_content_status"],
+            "REVISION_REQUIRED",
+        )
+        self.assertEqual(
+            by_id["source_behind_auth"]["expected_content_status"],
+            "BLOCKED_BY_INPUT",
+        )
+        self.assertEqual(
+            by_id["missing_approval_does_not_block_review"][
+                "expected_approval_status"
+            ],
+            "UNCONFIRMED",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

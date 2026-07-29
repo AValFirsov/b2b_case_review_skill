@@ -1,0 +1,4 @@
+interface:
+  display_name: "Проверка B2B-кейсов"
+  short_description: "Проверка доказательности и редактура B2B-кейсов"
+  default_prompt: "Use $b2b-case-review to review this completed Russian-language B2B case before publication and return the canonical Russian report."
