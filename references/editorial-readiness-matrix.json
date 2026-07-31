@@ -1,0 +1,322 @@
+{
+  "schema_version": "1.1",
+  "artifact_id": "editorial-readiness-matrix",
+  "label_ru": "Матрица редакционной готовности",
+  "description_ru": "Формальный источник расчёта состояния контента, согласований и итоговой редакционной готовности.",
+  "evaluation_policy": {
+    "label_ru": "Политика вычисления",
+    "description_ru": "Сначала по приоритетным правилам вычисляются состояние контента и состояние согласований, затем ровно одна строка полной матрицы определяет редакционную готовность.",
+    "rule_selection": "FIRST_MATCH_WINS",
+    "matrix_match": "EXACTLY_ONE"
+  },
+  "input_contract": {
+    "label_ru": "Входные данные вычисления",
+    "description_ru": "Фиксирует обязательные типы и связи, чтобы состояния нельзя было получить из неоднозначных или противоречивых счётчиков.",
+    "fields": {
+      "input_status": {
+        "type": "ENUM",
+        "namespace": "input_status"
+      },
+      "mandatory_criteria_not_assessed": {
+        "type": "NON_NEGATIVE_INTEGER"
+      },
+      "user_declared_approvals_not_required": {
+        "type": "BOOLEAN"
+      },
+      "approvals": {
+        "type": "ARRAY",
+        "item_required_fields": [
+          "id",
+          "subject",
+          "owner",
+          "confirmed",
+          "basis"
+        ],
+        "id_pattern": "^APR-(?=[0-9]*[1-9])[0-9]+$",
+        "non_empty_text_fields": [
+          "subject",
+          "owner",
+          "basis"
+        ],
+        "confirmed_type": "BOOLEAN",
+        "unique_by": "id"
+      }
+    },
+    "derived_fields": {
+      "mandatory_approvals_total": "COUNT(approvals)",
+      "mandatory_approvals_confirmed": "COUNT(approvals WHERE confirmed = true)"
+    },
+    "invariants": [
+      "NOT_REQUIRED_REQUIRES_EMPTY_APPROVALS",
+      "CONFIRMED_REQUIRES_NON_EMPTY_APPROVALS",
+      "COUNTERS_EQUAL_DERIVED_FIELDS"
+    ]
+  },
+  "priority_rules": {
+    "content_status": [
+      {
+        "id": "CONTENT-01",
+        "priority": 1,
+        "label_ru": "Открытый блокер",
+        "description_ru": "Любой открытый блокер требует доработки; недоступность другой части входа не скрывает уже найденный блокер.",
+        "condition": {
+          "field": "open_findings.BLOCKER",
+          "operator": "GREATER_THAN",
+          "value": 0
+        },
+        "result": "REVISION_REQUIRED"
+      },
+      {
+        "id": "CONTENT-02",
+        "priority": 2,
+        "label_ru": "Открытое важное замечание",
+        "description_ru": "Любое открытое важное замечание требует доработки; недоступность другой части входа не скрывает уже найденную проблему.",
+        "condition": {
+          "field": "open_findings.IMPORTANT",
+          "operator": "GREATER_THAN",
+          "value": 0
+        },
+        "result": "REVISION_REQUIRED"
+      },
+      {
+        "id": "CONTENT-03",
+        "priority": 3,
+        "label_ru": "Критически важный вход недоступен",
+        "description_ru": "Если критически важный вход недоступен и хотя бы один обязательный критерий нельзя оценить, состояние контента определить невозможно.",
+        "condition": {
+          "all": [
+            {
+              "field": "input_status",
+              "operator": "EQUALS",
+              "value": "BLOCKED"
+            },
+            {
+              "field": "mandatory_criteria_not_assessed",
+              "operator": "GREATER_THAN",
+              "value": 0
+            }
+          ]
+        },
+        "result": "BLOCKED_BY_INPUT"
+      },
+      {
+        "id": "CONTENT-04",
+        "priority": 4,
+        "label_ru": "Остались рекомендации или принятые исключения",
+        "description_ru": "При отсутствии открытых блокеров и важных замечаний рекомендации или принятые исключения дают состояние «Готов с рекомендациями».",
+        "condition": {
+          "any": [
+            {
+              "field": "open_findings.SUGGESTION",
+              "operator": "GREATER_THAN",
+              "value": 0
+            },
+            {
+              "field": "accepted_exceptions",
+              "operator": "GREATER_THAN",
+              "value": 0
+            }
+          ]
+        },
+        "result": "READY_WITH_NOTES"
+      },
+      {
+        "id": "CONTENT-05",
+        "priority": 5,
+        "label_ru": "Содержательных препятствий нет",
+        "description_ru": "Если более приоритетные условия не сработали, контент считается готовым.",
+        "condition": {
+          "operator": "ALWAYS"
+        },
+        "result": "READY"
+      }
+    ],
+    "approval_status": [
+      {
+        "id": "APPROVAL-01",
+        "priority": 1,
+        "label_ru": "Есть открытый блокирующий вопрос",
+        "description_ru": "Любой открытый gate с blocks_readiness=true требует решения ответственного независимо от других сведений о согласованиях.",
+        "condition": {
+          "field": "open_blocking_gates",
+          "operator": "GREATER_THAN",
+          "value": 0
+        },
+        "result": "DECISION_REQUIRED"
+      },
+      {
+        "id": "APPROVAL-02",
+        "priority": 2,
+        "label_ru": "Пользователь подтвердил отсутствие обязательных согласований",
+        "description_ru": "Согласования считаются ненужными только после явного сообщения пользователя.",
+        "condition": {
+          "field": "user_declared_approvals_not_required",
+          "operator": "EQUALS",
+          "value": true
+        },
+        "result": "NOT_REQUIRED"
+      },
+      {
+        "id": "APPROVAL-03",
+        "priority": 3,
+        "label_ru": "Все обязательные согласования подтверждены",
+        "description_ru": "Статус подтверждённых согласований назначается, когда известен непустой перечень обязательных согласований и каждое из них подтверждено.",
+        "condition": {
+          "all": [
+            {
+              "field": "mandatory_approvals_total",
+              "operator": "GREATER_THAN",
+              "value": 0
+            },
+            {
+              "left_field": "mandatory_approvals_confirmed",
+              "operator": "EQUALS_FIELD",
+              "right_field": "mandatory_approvals_total"
+            }
+          ]
+        },
+        "result": "CONFIRMED"
+      },
+      {
+        "id": "APPROVAL-04",
+        "priority": 4,
+        "label_ru": "Сведения о согласованиях отсутствуют или неполны",
+        "description_ru": "Если более приоритетные условия не сработали, сведения о согласованиях считаются не предоставленными.",
+        "condition": {
+          "operator": "ALWAYS"
+        },
+        "result": "NOT_PROVIDED"
+      }
+    ]
+  },
+  "matrix": [
+    {
+      "id": "MATRIX-01",
+      "content_status": "READY",
+      "approval_status": "NOT_PROVIDED",
+      "editorial_readiness": "CONDITIONAL",
+      "label_ru": "Готовый контент без сведений о согласованиях",
+      "description_ru": "Контент готов, но редакционная готовность остаётся условной, пока нет сведений об обязательных согласованиях."
+    },
+    {
+      "id": "MATRIX-02",
+      "content_status": "READY",
+      "approval_status": "NOT_REQUIRED",
+      "editorial_readiness": "READY",
+      "label_ru": "Готовый контент без требуемых согласований",
+      "description_ru": "Контент редакционно готов, а пользователь явно подтвердил, что обязательные согласования не требуются."
+    },
+    {
+      "id": "MATRIX-03",
+      "content_status": "READY",
+      "approval_status": "CONFIRMED",
+      "editorial_readiness": "READY",
+      "label_ru": "Готовый контент с подтверждёнными согласованиями",
+      "description_ru": "Контент редакционно готов, и все обязательные согласования подтверждены."
+    },
+    {
+      "id": "MATRIX-04",
+      "content_status": "READY",
+      "approval_status": "DECISION_REQUIRED",
+      "editorial_readiness": "CONDITIONAL",
+      "label_ru": "Готовый контент с открытым блокирующим вопросом",
+      "description_ru": "Контент готов, но редакционная готовность остаётся условной до решения ответственного."
+    },
+    {
+      "id": "MATRIX-05",
+      "content_status": "READY_WITH_NOTES",
+      "approval_status": "NOT_PROVIDED",
+      "editorial_readiness": "CONDITIONAL",
+      "label_ru": "Контент с рекомендациями без сведений о согласованиях",
+      "description_ru": "Содержательных блокеров нет, но есть рекомендации или принятые исключения и отсутствуют сведения о согласованиях."
+    },
+    {
+      "id": "MATRIX-06",
+      "content_status": "READY_WITH_NOTES",
+      "approval_status": "NOT_REQUIRED",
+      "editorial_readiness": "READY",
+      "label_ru": "Контент с рекомендациями без требуемых согласований",
+      "description_ru": "Материал редакционно готов с рекомендациями, а обязательные согласования не требуются."
+    },
+    {
+      "id": "MATRIX-07",
+      "content_status": "READY_WITH_NOTES",
+      "approval_status": "CONFIRMED",
+      "editorial_readiness": "READY",
+      "label_ru": "Контент с рекомендациями и подтверждёнными согласованиями",
+      "description_ru": "Материал редакционно готов с рекомендациями, и все обязательные согласования подтверждены."
+    },
+    {
+      "id": "MATRIX-08",
+      "content_status": "READY_WITH_NOTES",
+      "approval_status": "DECISION_REQUIRED",
+      "editorial_readiness": "CONDITIONAL",
+      "label_ru": "Контент с рекомендациями и открытым блокирующим вопросом",
+      "description_ru": "Содержательных блокеров нет, но редакционная готовность остаётся условной до решения ответственного."
+    },
+    {
+      "id": "MATRIX-09",
+      "content_status": "REVISION_REQUIRED",
+      "approval_status": "NOT_PROVIDED",
+      "editorial_readiness": "NOT_READY",
+      "label_ru": "Требуется доработка, сведения о согласованиях не предоставлены",
+      "description_ru": "Открытые содержательные проблемы требуют доработки независимо от отсутствия сведений о согласованиях."
+    },
+    {
+      "id": "MATRIX-10",
+      "content_status": "REVISION_REQUIRED",
+      "approval_status": "NOT_REQUIRED",
+      "editorial_readiness": "NOT_READY",
+      "label_ru": "Требуется доработка, согласования не требуются",
+      "description_ru": "Отсутствие обязательных согласований не отменяет открытые содержательные проблемы."
+    },
+    {
+      "id": "MATRIX-11",
+      "content_status": "REVISION_REQUIRED",
+      "approval_status": "CONFIRMED",
+      "editorial_readiness": "NOT_READY",
+      "label_ru": "Требуется доработка при подтверждённых согласованиях",
+      "description_ru": "Подтверждённые согласования не отменяют открытые содержательные проблемы."
+    },
+    {
+      "id": "MATRIX-12",
+      "content_status": "REVISION_REQUIRED",
+      "approval_status": "DECISION_REQUIRED",
+      "editorial_readiness": "NOT_READY",
+      "label_ru": "Требуется доработка и решение ответственного",
+      "description_ru": "Открытые содержательные проблемы требуют доработки; дополнительный gate не изменяет итог «Требуется доработка»."
+    },
+    {
+      "id": "MATRIX-13",
+      "content_status": "BLOCKED_BY_INPUT",
+      "approval_status": "NOT_PROVIDED",
+      "editorial_readiness": "UNKNOWN",
+      "label_ru": "Готовность не определена, сведения о согласованиях не предоставлены",
+      "description_ru": "Критически важный вход недоступен, поэтому редакционную готовность нельзя определить независимо от сведений о согласованиях."
+    },
+    {
+      "id": "MATRIX-14",
+      "content_status": "BLOCKED_BY_INPUT",
+      "approval_status": "NOT_REQUIRED",
+      "editorial_readiness": "UNKNOWN",
+      "label_ru": "Готовность не определена, согласования не требуются",
+      "description_ru": "Отсутствие обязательных согласований не компенсирует недоступность критически важного входа."
+    },
+    {
+      "id": "MATRIX-15",
+      "content_status": "BLOCKED_BY_INPUT",
+      "approval_status": "CONFIRMED",
+      "editorial_readiness": "UNKNOWN",
+      "label_ru": "Готовность не определена при подтверждённых согласованиях",
+      "description_ru": "Подтверждённые согласования не компенсируют недоступность критически важного входа."
+    },
+    {
+      "id": "MATRIX-16",
+      "content_status": "BLOCKED_BY_INPUT",
+      "approval_status": "DECISION_REQUIRED",
+      "editorial_readiness": "UNKNOWN",
+      "label_ru": "Готовность не определена и требуется решение ответственного",
+      "description_ru": "Недоступность критически важного входа не позволяет определить редакционную готовность; открытый gate фиксируется отдельно."
+    }
+  ]
+}

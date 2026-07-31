@@ -1,0 +1,36 @@
+[
+  {
+    "id": "apply_without_preview",
+    "scenario": "APPLY_WITHOUT_PREVIEW",
+    "fix_ids": [
+      "FIX-01"
+    ],
+    "expected_error": "safe-fix negative case apply_without_preview: safe-fix application requires preview receipts"
+  },
+  {
+    "id": "stale_source",
+    "scenario": "STALE_SOURCE",
+    "fix_ids": [
+      "FIX-06"
+    ],
+    "source_suffix": "\n",
+    "expected_terminal_status": "STALE",
+    "expected_error": "safe-fix negative case stale_source: terminal status STALE"
+  },
+  {
+    "id": "overlapping_fixes",
+    "scenario": "OVERLAPPING_FIXES",
+    "fix_ids": [
+      "FIX-05",
+      "FIX-06"
+    ],
+    "finding_overrides": {
+      "F-04": {
+        "resolution": "OPEN",
+        "claim_support": "NOT_SUPPORTED_IN_PACKAGE"
+      }
+    },
+    "expected_terminal_status": "CONFLICT",
+    "expected_error": "safe-fix negative case overlapping_fixes: terminal status CONFLICT"
+  }
+]

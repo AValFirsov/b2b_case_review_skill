@@ -1,0 +1,717 @@
+[
+  {
+    "id": "wrong_score_total",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "score.total",
+        "value": 99
+      }
+    ],
+    "expected_error": "score.total"
+  },
+  {
+    "id": "duplicate_finding_id",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "duplicate",
+        "path": "findings.0"
+      }
+    ],
+    "expected_error": "duplicate finding ID"
+  },
+  {
+    "id": "missing_claim",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "findings.0.claim_ids",
+        "value": [
+          "CLM-404"
+        ]
+      }
+    ],
+    "expected_error": "unknown claim ID"
+  },
+  {
+    "id": "missing_source",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "findings.0.source_ids",
+        "value": [
+          "SRC-404"
+        ]
+      }
+    ],
+    "expected_error": "unknown source ID"
+  },
+  {
+    "id": "ready_with_open_blocker",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "findings.0.severity",
+        "value": "BLOCKER"
+      },
+      {
+        "op": "set",
+        "path": "summary.content_status",
+        "value": "READY"
+      },
+      {
+        "op": "set",
+        "path": "summary.editorial_readiness",
+        "value": "READY"
+      }
+    ],
+    "expected_error": "content_status"
+  },
+  {
+    "id": "confirmed_with_open_blocking_gate",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "append",
+        "path": "gates",
+        "value": {
+          "id": "GATE-01",
+          "question": "Подтверждено ли согласование?",
+          "owner": "CLIENT",
+          "status": "OPEN",
+          "blocks_readiness": true,
+          "related_findings": [],
+          "required_confirmation": "Подтверждение клиента",
+          "resolution_note": null
+        }
+      },
+      {
+        "op": "set",
+        "path": "summary.approval_status",
+        "value": "CONFIRMED"
+      }
+    ],
+    "expected_error": "approval_status"
+  },
+  {
+    "id": "unknown_enum_code",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "findings.0.severity",
+        "value": "EXTREME"
+      }
+    ],
+    "expected_error": "unknown finding_severity code"
+  },
+  {
+    "id": "incomplete_readiness_matrix",
+    "target": "readiness_matrix",
+    "operations": [
+      {
+        "op": "delete",
+        "path": "matrix.0"
+      }
+    ],
+    "expected_error": "matrix does not cover"
+  },
+  {
+    "id": "broken_priority_condition",
+    "target": "readiness_matrix",
+    "operations": [
+      {
+        "op": "set",
+        "path": "priority_rules.content_status.0.condition",
+        "value": {
+          "operator": "ALWAYS"
+        }
+      }
+    ],
+    "expected_error": "canonical decision rule"
+  },
+  {
+    "id": "confirmed_without_approval_inventory",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "summary.approval_status",
+        "value": "CONFIRMED"
+      }
+    ],
+    "expected_error": "summary.approval_status"
+  },
+  {
+    "id": "unauthorized_accepted_exception",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "findings.0.resolution",
+        "value": "ACCEPTED_EXCEPTION"
+      }
+    ],
+    "expected_error": "accepted exception is not allowed by rule"
+  },
+  {
+    "id": "malformed_safe_fix",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "delete",
+        "path": "safe_fixes.0.source_version"
+      }
+    ],
+    "expected_error": "source_version is invalid"
+  },
+  {
+    "id": "wrong_score_weights",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "score.categories.0.maximum",
+        "value": 39
+      },
+      {
+        "op": "set",
+        "path": "score.categories.0.awarded",
+        "value": 39
+      },
+      {
+        "op": "set",
+        "path": "score.total",
+        "value": 99
+      },
+      {
+        "op": "set",
+        "path": "score.maximum",
+        "value": 99
+      }
+    ],
+    "expected_error": "preserve weights"
+  },
+  {
+    "id": "blocked_input_reported_ready",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "input_status",
+        "value": "BLOCKED"
+      },
+      {
+        "op": "set",
+        "path": "mandatory_criteria_not_assessed",
+        "value": 1
+      }
+    ],
+    "expected_error": "summary.content_status mismatch"
+  },
+  {
+    "id": "obsolete_input_availability_boolean",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "critical_input_unavailable",
+        "value": true
+      }
+    ],
+    "expected_error": "critical_input_unavailable is obsolete"
+  },
+  {
+    "id": "string_approvals_not_required",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "user_declared_approvals_not_required",
+        "value": "false"
+      }
+    ],
+    "expected_error": "user_declared_approvals_not_required must be boolean"
+  },
+  {
+    "id": "confirmed_counters_without_approval_cards",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "mandatory_approvals_total",
+        "value": 1
+      },
+      {
+        "op": "set",
+        "path": "mandatory_approvals_confirmed",
+        "value": 1
+      },
+      {
+        "op": "set",
+        "path": "summary.approval_status",
+        "value": "CONFIRMED"
+      },
+      {
+        "op": "set",
+        "path": "summary.editorial_readiness",
+        "value": "READY"
+      }
+    ],
+    "expected_error": "must equal approval card count"
+  },
+  {
+    "id": "string_approval_confirmation",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "append",
+        "path": "approvals",
+        "value": {
+          "id": "APR-01",
+          "subject": "Результаты кейса",
+          "owner": "Клиент",
+          "basis": "Письмо клиента",
+          "confirmed": "false"
+        }
+      },
+      {
+        "op": "set",
+        "path": "mandatory_approvals_total",
+        "value": 1
+      }
+    ],
+    "expected_error": "approvals[0].confirmed must be boolean"
+  },
+  {
+    "id": "not_required_with_approval_registry",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "user_declared_approvals_not_required",
+        "value": true
+      },
+      {
+        "op": "append",
+        "path": "approvals",
+        "value": {
+          "id": "APR-01",
+          "subject": "Результаты кейса",
+          "owner": "Клиент",
+          "basis": "Письмо клиента",
+          "confirmed": false
+        }
+      },
+      {
+        "op": "set",
+        "path": "mandatory_approvals_total",
+        "value": 1
+      },
+      {
+        "op": "set",
+        "path": "summary.approval_status",
+        "value": "NOT_REQUIRED"
+      },
+      {
+        "op": "set",
+        "path": "summary.editorial_readiness",
+        "value": "READY"
+      }
+    ],
+    "expected_error": "contradicts a non-empty approval registry"
+  },
+  {
+    "id": "duplicate_approval_card_id",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "append",
+        "path": "approvals",
+        "value": {
+          "id": "APR-01",
+          "subject": "Результаты кейса",
+          "owner": "Клиент",
+          "basis": "Письмо клиента",
+          "confirmed": false
+        }
+      },
+      {
+        "op": "append",
+        "path": "approvals",
+        "value": {
+          "id": "APR-01",
+          "subject": "Результаты кейса",
+          "owner": "Клиент",
+          "basis": "Письмо клиента",
+          "confirmed": false
+        }
+      }
+    ],
+    "expected_error": "duplicate approval ID"
+  },
+  {
+    "id": "accepted_exception_with_client_gate",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "findings.0.rule_ids",
+        "value": ["PUB-16"]
+      },
+      {
+        "op": "set",
+        "path": "findings.0.resolution",
+        "value": "ACCEPTED_EXCEPTION"
+      },
+      {
+        "op": "set",
+        "path": "findings.0.requires_human_decision",
+        "value": true
+      },
+      {
+        "op": "set",
+        "path": "findings.0.gate_ids",
+        "value": ["GATE-01"]
+      },
+      {
+        "op": "set",
+        "path": "findings.0.exception_allowed_by_rule",
+        "value": true
+      },
+      {
+        "op": "append",
+        "path": "gates",
+        "value": {
+          "id": "GATE-01",
+          "question": "Принять исключение?",
+          "owner": "CLIENT",
+          "status": "RESOLVED",
+          "blocks_readiness": false,
+          "related_findings": ["F-01"],
+          "required_confirmation": "Решение редактора",
+          "resolution_note": "Исключение принято."
+        }
+      }
+    ],
+    "expected_error": "gate owner must be EDITOR"
+  },
+  {
+    "id": "accepted_exception_with_mixed_rules",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "findings.0.rule_ids",
+        "value": ["PUB-16", "LANG-01"]
+      },
+      {
+        "op": "set",
+        "path": "findings.0.resolution",
+        "value": "ACCEPTED_EXCEPTION"
+      },
+      {
+        "op": "set",
+        "path": "findings.0.requires_human_decision",
+        "value": true
+      },
+      {
+        "op": "set",
+        "path": "findings.0.gate_ids",
+        "value": ["GATE-01"]
+      },
+      {
+        "op": "set",
+        "path": "findings.0.exception_allowed_by_rule",
+        "value": true
+      },
+      {
+        "op": "append",
+        "path": "gates",
+        "value": {
+          "id": "GATE-01",
+          "question": "Принять исключение?",
+          "owner": "EDITOR",
+          "status": "RESOLVED",
+          "blocks_readiness": false,
+          "related_findings": ["F-01"],
+          "required_confirmation": "Решение редактора",
+          "resolution_note": "Исключение принято."
+        }
+      }
+    ],
+    "expected_error": "every linked rule must permit an exception"
+  },
+  {
+    "id": "accepted_exception_without_gate_question",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "findings.0.rule_ids",
+        "value": ["PUB-16"]
+      },
+      {
+        "op": "set",
+        "path": "findings.0.resolution",
+        "value": "ACCEPTED_EXCEPTION"
+      },
+      {
+        "op": "set",
+        "path": "findings.0.requires_human_decision",
+        "value": true
+      },
+      {
+        "op": "set",
+        "path": "findings.0.gate_ids",
+        "value": ["GATE-01"]
+      },
+      {
+        "op": "set",
+        "path": "findings.0.exception_allowed_by_rule",
+        "value": true
+      },
+      {
+        "op": "append",
+        "path": "gates",
+        "value": {
+          "id": "GATE-01",
+          "question": "",
+          "owner": "EDITOR",
+          "status": "RESOLVED",
+          "blocks_readiness": false,
+          "related_findings": ["F-01"],
+          "required_confirmation": "Решение редактора",
+          "resolution_note": "Исключение принято."
+        }
+      }
+    ],
+    "expected_error": "gates[0].question must be a non-empty string"
+  },
+  {
+    "id": "accepted_exception_without_required_confirmation",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "findings.0.rule_ids",
+        "value": ["PUB-16"]
+      },
+      {
+        "op": "set",
+        "path": "findings.0.resolution",
+        "value": "ACCEPTED_EXCEPTION"
+      },
+      {
+        "op": "set",
+        "path": "findings.0.requires_human_decision",
+        "value": true
+      },
+      {
+        "op": "set",
+        "path": "findings.0.gate_ids",
+        "value": ["GATE-01"]
+      },
+      {
+        "op": "set",
+        "path": "findings.0.exception_allowed_by_rule",
+        "value": true
+      },
+      {
+        "op": "append",
+        "path": "gates",
+        "value": {
+          "id": "GATE-01",
+          "question": "Принять исключение?",
+          "owner": "EDITOR",
+          "status": "RESOLVED",
+          "blocks_readiness": false,
+          "related_findings": ["F-01"],
+          "required_confirmation": "",
+          "resolution_note": "Исключение принято."
+        }
+      }
+    ],
+    "expected_error": "gates[0].required_confirmation must be a non-empty string"
+  },
+  {
+    "id": "missing_source_claim_links",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "delete",
+        "path": "sources.0.claim_ids"
+      }
+    ],
+    "expected_error": "sources[0].claim_ids must be a list"
+  },
+  {
+    "id": "unknown_source_claim_link",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "sources.0.claim_ids",
+        "value": ["CLM-404"]
+      }
+    ],
+    "expected_error": "unknown claim ID"
+  },
+  {
+    "id": "claim_missing_source_backlink",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "sources.0.claim_ids",
+        "value": []
+      }
+    ],
+    "expected_error": "CLM-01 is not linked back from SRC-01"
+  },
+  {
+    "id": "source_missing_claim_backlink",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "claims.0.source_ids",
+        "value": []
+      }
+    ],
+    "expected_error": "SRC-01 is not linked back from CLM-01"
+  },
+  {
+    "id": "last_match_wins_policy",
+    "target": "readiness_matrix",
+    "operations": [
+      {
+        "op": "set",
+        "path": "evaluation_policy.rule_selection",
+        "value": "LAST_MATCH_WINS"
+      }
+    ],
+    "expected_error": "rule_selection must be FIRST_MATCH_WINS"
+  },
+  {
+    "id": "multiple_matrix_matches_policy",
+    "target": "readiness_matrix",
+    "operations": [
+      {
+        "op": "set",
+        "path": "evaluation_policy.matrix_match",
+        "value": "ONE_OR_MORE"
+      }
+    ],
+    "expected_error": "matrix_match must be EXACTLY_ONE"
+  },
+  {
+    "id": "empty_finding_action",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "findings.0.action",
+        "value": "  "
+      }
+    ],
+    "expected_error": "findings[0].action must be a non-empty string"
+  },
+  {
+    "id": "duplicate_finding_rule_id",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "findings.0.rule_ids",
+        "value": ["LANG-01", "LANG-01"]
+      }
+    ],
+    "expected_error": "findings[0].rule_ids has duplicate rule IDs"
+  },
+  {
+    "id": "open_gate_with_resolution_note",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "append",
+        "path": "gates",
+        "value": {
+          "id": "GATE-01",
+          "question": "Можно ли закрыть вопрос?",
+          "owner": "EDITOR",
+          "status": "OPEN",
+          "blocks_readiness": false,
+          "related_findings": [],
+          "required_confirmation": "Решение редактора",
+          "resolution_note": "Решение ещё не принято."
+        }
+      }
+    ],
+    "expected_error": "OPEN gate requires resolution_note=null"
+  },
+  {
+    "id": "resolved_gate_without_resolution_note",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "append",
+        "path": "gates",
+        "value": {
+          "id": "GATE-01",
+          "question": "Можно ли закрыть вопрос?",
+          "owner": "EDITOR",
+          "status": "RESOLVED",
+          "blocks_readiness": false,
+          "related_findings": [],
+          "required_confirmation": "Решение редактора",
+          "resolution_note": null
+        }
+      }
+    ],
+    "expected_error": "gates[0].resolution_note must be a non-empty string"
+  },
+  {
+    "id": "open_gate_without_resolution_note",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "append",
+        "path": "gates",
+        "value": {
+          "id": "GATE-01",
+          "question": "Можно ли закрыть вопрос?",
+          "owner": "EDITOR",
+          "status": "OPEN",
+          "blocks_readiness": false,
+          "related_findings": [],
+          "required_confirmation": "Решение редактора"
+        }
+      }
+    ],
+    "expected_error": "OPEN gate requires resolution_note=null"
+  },
+  {
+    "id": "approval_without_basis",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "append",
+        "path": "approvals",
+        "value": {
+          "id": "APR-01",
+          "subject": "Результаты кейса",
+          "owner": "Клиент",
+          "confirmed": true,
+          "basis": ""
+        }
+      }
+    ],
+    "expected_error": "approvals[0].basis must be a non-empty string"
+  }
+]

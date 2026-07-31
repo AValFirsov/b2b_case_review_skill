@@ -1,0 +1,428 @@
+{
+  "schema_version": "1.1",
+  "initial_status": "PROPOSED",
+  "terminal_statuses": [
+    "APPLIED",
+    "REJECTED",
+    "STALE",
+    "CONFLICT",
+    "SKIPPED"
+  ],
+  "transitions": {
+    "PROPOSED": [
+      "PREVIEWED"
+    ],
+    "PREVIEWED": [
+      "APPROVED",
+      "REJECTED"
+    ],
+    "APPROVED": [
+      "APPLIED",
+      "STALE",
+      "CONFLICT",
+      "SKIPPED"
+    ],
+    "APPLIED": [],
+    "REJECTED": [],
+    "STALE": [],
+    "CONFLICT": [],
+    "SKIPPED": []
+  },
+  "preconditions": {
+    "PROPOSED->PREVIEWED": [
+      {
+        "id": "PREVIEW-01",
+        "label_ru": "Карточка правки заполнена",
+        "description_ru": "Все обязательные поля карточки правки присутствуют и соответствуют контракту."
+      },
+      {
+        "id": "PREVIEW-02",
+        "label_ru": "Исходный и новый фрагменты показаны полностью",
+        "description_ru": "Предпросмотр содержит точные before и after, идентификатор правки, местоположение и класс безопасности."
+      }
+    ],
+    "PREVIEWED->APPROVED": [
+      {
+        "id": "APPROVE-01",
+        "label_ru": "Получено явное подтверждение пользователя",
+        "description_ru": "Пользователь явно подтвердил конкретный FIX-ID после предпросмотра."
+      },
+      {
+        "id": "APPROVE-02",
+        "label_ru": "Предпросмотр не изменился",
+        "description_ru": "ID, finding_id, source_version, locator, before, after, safety_class и eligibility совпадают с показанной пользователю карточкой."
+      }
+    ],
+    "PREVIEWED->REJECTED": [
+      {
+        "id": "REJECT-01",
+        "label_ru": "Пользователь отклонил правку",
+        "description_ru": "Пользователь явно отклонил конкретный FIX-ID после предпросмотра."
+      }
+    ],
+    "APPROVED->APPLIED": [
+      {
+        "id": "APPLY-01",
+        "label_ru": "Правка подтверждена",
+        "description_ru": "Текущее состояние карточки равно APPROVED."
+      },
+      {
+        "id": "APPLY-02",
+        "label_ru": "Правка применима",
+        "description_ru": "eligibility равно SAFE; значения NEEDS_DATA, NEEDS_DECISION и UNSAFE запрещают применение."
+      },
+      {
+        "id": "APPLY-03",
+        "label_ru": "Версия материала совпадает",
+        "description_ru": "Повторно вычисленный fingerprint материала полностью совпадает с source_version карточки."
+      },
+      {
+        "id": "APPLY-04",
+        "label_ru": "Связанное замечание открыто",
+        "description_ru": "finding_id существует и его resolution равно OPEN."
+      },
+      {
+        "id": "APPLY-05",
+        "label_ru": "Местоположение существует",
+        "description_ru": "locator соответствует контракту и указывает на существующий абзац исходной версии."
+      },
+      {
+        "id": "APPLY-06",
+        "label_ru": "Исходный фрагмент совпал однозначно",
+        "description_ru": "Для строкового locator before найден ровно один раз; объектный locator с occurrence выбирает одно явно указанное точное вхождение без нормализации пробелов или регистра."
+      },
+      {
+        "id": "APPLY-07",
+        "label_ru": "Правки не пересекаются",
+        "description_ru": "Диапазон замены не пересекается с диапазоном другой выбранной правки."
+      },
+      {
+        "id": "APPLY-08",
+        "label_ru": "Защищённые фрагменты сохранены",
+        "description_ru": "Правка не изменяет прямую цитату, бренд, компанию, участника, URL, код, идентификатор или подтверждённое фактическое значение без отдельного разрешения."
+      },
+      {
+        "id": "APPLY-09",
+        "label_ru": "Новые данные не добавлены",
+        "description_ru": "Правка не добавляет новый факт, число, дату, период, единицу, сущность, источник, причинность, гарантию или более широкий масштаб."
+      },
+      {
+        "id": "APPLY-10",
+        "label_ru": "Границы абзаца сохранены",
+        "description_ru": "В версии 1.1 after не добавляет и не удаляет границы абзацев; изменение количества абзацев требует новой проверки."
+      }
+    ],
+    "APPROVED->STALE": [
+      {
+        "id": "STALE-01",
+        "label_ru": "Версия изменилась",
+        "description_ru": "Повторно вычисленный fingerprint не совпадает с source_version."
+      },
+      {
+        "id": "STALE-02",
+        "label_ru": "Исходный фрагмент изменился или исчез",
+        "description_ru": "Указанный абзац существует, но before больше не найден точным совпадением."
+      }
+    ],
+    "APPROVED->CONFLICT": [
+      {
+        "id": "CONFLICT-01",
+        "label_ru": "Совпадение неоднозначно",
+        "description_ru": "В указанном абзаце найдено больше одного точного совпадения before."
+      },
+      {
+        "id": "CONFLICT-02",
+        "label_ru": "Правки пересекаются",
+        "description_ru": "Диапазон замены пересекается хотя бы с одной другой выбранной правкой."
+      }
+    ],
+    "APPROVED->SKIPPED": [
+      {
+        "id": "SKIP-01",
+        "label_ru": "Применение намеренно пропущено",
+        "description_ru": "Пользователь или исполнитель явно исключил подтверждённую правку из текущего применения до изменения текста; причина пропуска обязательна."
+      }
+    ]
+  },
+  "source_fingerprint": {
+    "label_ru": "Контракт отпечатка исходной версии",
+    "description_ru": "Однозначно связывает карточку правки с текстом, который видел проверяющий агент.",
+    "algorithm": "SHA-256",
+    "serialized_format": "sha256:<64 lowercase hexadecimal characters>",
+    "encoding": "UTF-8",
+    "line_endings": "LF",
+    "line_ending_rule": {
+      "label_ru": "Только LF",
+      "description_ru": "Перед кодированием CRLF и одиночный CR преобразуются в LF; иных изменений текста не выполняется."
+    },
+    "whitespace_normalization": "NONE",
+    "unicode_normalization": "NONE",
+    "trimming": "NONE",
+    "input_basis": {
+      "TEXT": {
+        "label_ru": "Текст в сообщении",
+        "description_ru": "Хешируется полный переданный пользователем текст после единственного преобразования окончаний строк в LF.",
+        "content": "USER_TEXT",
+        "excluded_regions": []
+      },
+      "DOCX": {
+        "label_ru": "Текст, извлечённый из DOCX",
+        "description_ru": "Хешируется полная текстовая версия, извлечённая для проверки, после преобразования окончаний строк в LF; бинарные байты DOCX не хешируются как source_version правки.",
+        "content": "EXTRACTED_TEXT",
+        "excluded_regions": []
+      },
+      "URL": {
+        "label_ru": "Авторский текст, извлечённый из URL",
+        "description_ru": "Хешируется только извлечённый авторский материал кейса в порядке чтения после преобразования окончаний строк в LF; навигация, футер, рекомендации и глобальные промоблоки не входят в отпечаток.",
+        "content": "EXTRACTED_AUTHOR_TEXT",
+        "excluded_regions": [
+          "NAVIGATION",
+          "FOOTER",
+          "RECOMMENDATIONS",
+          "GLOBAL_PROMO_BLOCKS"
+        ]
+      }
+    }
+  },
+  "locator_contract": {
+    "label_ru": "Контракт местоположения правки",
+    "description_ru": "Правка адресуется к одному абзацу канонической извлечённой версии материала.",
+    "type": "PARAGRAPH",
+    "index_base": 1,
+    "format": "paragraph-<index>",
+    "pattern": "^paragraph-[1-9][0-9]*$",
+    "paragraph_order": {
+      "label_ru": "Порядок абзацев",
+      "description_ru": "Нумерация начинается с 1 и следует порядку абзацев в полной извлечённой версии, использованной для source_fingerprint."
+    },
+    "exact_match": {
+      "label_ru": "Точное совпадение",
+      "description_ru": "before сопоставляется с содержимым указанного абзаца посимвольно, с учётом регистра и без нормализации пробелов."
+    },
+    "supported_forms": {
+      "string": {
+        "label_ru": "Локатор абзаца",
+        "description_ru": "Строка paragraph-N; before должен встретиться в абзаце ровно один раз."
+      },
+      "object": {
+        "label_ru": "Локатор точного вхождения",
+        "description_ru": "Объект с 1-based paragraph, точным exact и необязательным 1-based occurrence. occurrence разрешает выбрать конкретное вхождение, когда одинаковый before повторяется в одном абзаце.",
+        "required_fields": [
+          "paragraph",
+          "exact"
+        ],
+        "optional_fields": [
+          "occurrence"
+        ],
+        "paragraph_index_base": 1,
+        "occurrence_index_base": 1,
+        "matching": "EXACT"
+      }
+    },
+    "zero_matches_result": "STALE",
+    "multiple_matches_without_occurrence_result": "CONFLICT",
+    "explicit_occurrence_result": "SELECT_DECLARED_EXACT_MATCH"
+  },
+  "protected_span_policy": {
+    "label_ru": "Контракт защищённых фрагментов",
+    "description_ru": "Перед предпросмотром вызывающая сторона обязана разметить прямые цитаты, бренды, компании, участников, код, технические идентификаторы и подтверждённые фактические значения на канонической LF-версии текста. Движок дополнительно защищает распознанные URL, прямые цитаты, вероятные названия, включая латинские и CamelCase-написания, и код.",
+    "caller_annotation_required": true,
+    "automatic_kinds": [
+      "URL",
+      "DIRECT_QUOTE",
+      "POTENTIAL_ENTITY",
+      "CODE_OR_IDENTIFIER"
+    ],
+    "normalized_kinds": {
+      "CONFIRMED_QUANTITY": "PRESERVE_NORMALIZED_VALUE"
+    },
+    "coordinate_space": "CANONICAL_LF_TEXT",
+    "overlap_policy": {
+      "partial_overlap": "REJECT",
+      "fully_contained": "PRESERVE_EXACT_TEXT_ORDER",
+      "manifest_locked_after_preview": true
+    }
+  },
+  "preview_receipt_policy": {
+    "label_ru": "Неизменяемый чек предпросмотра",
+    "description_ru": "Подтверждение и применение принимают только карточки из предпросмотра с совпадающими хешами payload, абсолютных диапазонов, границы утверждения, типа входа и манифеста защищённых фрагментов.",
+    "hash_algorithm": "SHA-256",
+    "approval_input": "PREVIEW_RECEIPT_ONLY",
+    "approval_confirmation": "EXPLICIT_FIX_ID_LIST",
+    "application_input": "APPROVED_PREVIEW_RECEIPT_ONLY",
+    "protected_manifest_reuse": "EXACT_DIGEST_MATCH"
+  },
+  "finding_claim_span_contract": {
+    "label_ru": "Граница неподтверждённого утверждения",
+    "description_ru": "Удаление количественного значения разрешено только по claim_span связанного открытого finding; граница разрешается тем же точным locator-контрактом и фиксируется в чеке предпросмотра.",
+    "required_for_removed_quantity": true,
+    "required_for_removed_date_or_period": true,
+    "field": "finding.claim_span",
+    "support_field": "finding.claim_support",
+    "scopes": [
+      "CLAIM",
+      "SUBCLAIM"
+    ],
+    "complete_claim": {
+      "safety_class": "REMOVE_UNSUPPORTED_CLAIM",
+      "allowed_support": [
+        "NOT_SUPPORTED_IN_PACKAGE"
+      ],
+      "scope": "CLAIM",
+      "replacement_equals_claim_span": true,
+      "after_exactly_empty": true
+    },
+    "subclaim": {
+      "safety_class": "REMOVE_UNSUPPORTED_PART",
+      "allowed_support": [
+        "PARTIALLY_SUPPORTED_IN_PACKAGE",
+        "NOT_SUPPORTED_IN_PACKAGE"
+      ],
+      "scope": "SUBCLAIM",
+      "removed_quantity_inside_span": true,
+      "other_content_changes": "BOUNDARY_CLEANUP_ONLY"
+    }
+  },
+  "content_guard": {
+    "label_ru": "Детерминированные ограничения содержания",
+    "description_ru": "Автомат блокирует изменение количественного значения, знака, даты, периода, единицы и защищённого имени; языковая правка допускает только близкую орфографическую или грамматическую замену без добавления лексического содержания.",
+    "quantity_equivalence": "NORMALIZED_VALUE_AND_UNIT",
+    "date_period_equivalence": "NORMALIZED_VALUE",
+    "paragraph_boundary_policy": "PRESERVE_NEWLINE_RUN_STRUCTURE",
+    "language_unambiguous_policy": "NO_LEXICAL_ADDITION_AND_MAX_EDIT_DISTANCE_2",
+    "unknown_semantic_change": "REQUIRE_EXPLICIT_PREVIEW_AND_DECLARED_SUPPORT"
+  },
+  "artifact_id": "safe-fix-state-machine",
+  "label_ru": "Автомат безопасных правок",
+  "description_ru": "Определяет жизненный цикл правки от предложения до терминального результата и запрещает применение без предпросмотра и явного подтверждения.",
+  "status_metadata": {
+    "PROPOSED": {
+      "label_ru": "Предложена",
+      "description_ru": "Правка сформирована, но ещё не показана пользователю."
+    },
+    "PREVIEWED": {
+      "label_ru": "Показана в предпросмотре",
+      "description_ru": "Пользователь увидел точную карточку правки."
+    },
+    "APPROVED": {
+      "label_ru": "Подтверждена",
+      "description_ru": "Пользователь явно подтвердил показанную карточку правки."
+    },
+    "APPLIED": {
+      "label_ru": "Применена",
+      "description_ru": "Правка применена к новой версии материала."
+    },
+    "REJECTED": {
+      "label_ru": "Отклонена",
+      "description_ru": "Пользователь отклонил правку после предпросмотра."
+    },
+    "STALE": {
+      "label_ru": "Устарела",
+      "description_ru": "Исходная версия или точный фрагмент изменились."
+    },
+    "CONFLICT": {
+      "label_ru": "Конфликт",
+      "description_ru": "Правка неоднозначна или пересекается с другой правкой."
+    },
+    "SKIPPED": {
+      "label_ru": "Пропущена",
+      "description_ru": "Подтверждённая правка намеренно не применена; причина зафиксирована."
+    }
+  },
+  "transition_metadata": {
+    "PROPOSED->PREVIEWED": {
+      "label_ru": "Показать предпросмотр",
+      "description_ru": "Показать пользователю точную карточку предложенной правки."
+    },
+    "PREVIEWED->APPROVED": {
+      "label_ru": "Подтвердить правку",
+      "description_ru": "Зафиксировать явное подтверждение показанной карточки пользователем."
+    },
+    "PREVIEWED->REJECTED": {
+      "label_ru": "Отклонить правку",
+      "description_ru": "Зафиксировать явный отказ пользователя от показанной карточки."
+    },
+    "APPROVED->APPLIED": {
+      "label_ru": "Применить правку",
+      "description_ru": "Применить подтверждённую правку после успешной проверки всех предусловий."
+    },
+    "APPROVED->STALE": {
+      "label_ru": "Пометить правку устаревшей",
+      "description_ru": "Завершить карточку без применения, если исходная версия или фрагмент изменились."
+    },
+    "APPROVED->CONFLICT": {
+      "label_ru": "Зафиксировать конфликт",
+      "description_ru": "Завершить карточку без применения при неоднозначном совпадении или пересечении правок."
+    },
+    "APPROVED->SKIPPED": {
+      "label_ru": "Пропустить правку",
+      "description_ru": "Завершить карточку без изменения текста с обязательной причиной пропуска."
+    }
+  },
+  "fix_card_contract": {
+    "label_ru": "Контракт карточки правки",
+    "description_ru": "Минимальный набор полей, необходимый для предпросмотра и безопасного применения.",
+    "required_fields": [
+      "id",
+      "finding_id",
+      "source_version",
+      "locator",
+      "before",
+      "after",
+      "safety_class",
+      "eligibility",
+      "status"
+    ],
+    "field_rules": {
+      "id": {
+        "label_ru": "Идентификатор правки",
+        "description_ru": "Уникальный в текущей проверке идентификатор формата FIX-<положительное целое>.",
+        "pattern": "^FIX-(?=[0-9]*[1-9])[0-9]+$"
+      },
+      "finding_id": {
+        "label_ru": "Связанное замечание",
+        "description_ru": "Идентификатор существующего замечания формата F-<положительное целое>.",
+        "pattern": "^F-(?=[0-9]*[1-9])[0-9]+$"
+      },
+      "source_version": {
+        "label_ru": "Отпечаток версии",
+        "description_ru": "Fingerprint исходной версии по контракту source_fingerprint.",
+        "pattern": "^sha256:[0-9a-f]{64}$"
+      },
+      "locator": {
+        "label_ru": "Местоположение",
+        "description_ru": "Строка paragraph-N либо документированная объектная форма с точным вхождением по контракту locator_contract.",
+        "string_pattern": "^paragraph-[1-9][0-9]*$"
+      },
+      "before": {
+        "label_ru": "Исходный фрагмент",
+        "description_ru": "Непустой точный фрагмент: для строкового locator требуется одно вхождение, для объектного locator допустим явно выбранный occurrence."
+      },
+      "after": {
+        "label_ru": "Новый фрагмент",
+        "description_ru": "Точный результат замены; пустая строка допустима для подтверждённого удаления."
+      },
+      "safety_class": {
+        "label_ru": "Класс безопасности",
+        "description_ru": "Значение из namespace fix_safety_class в state-model.json."
+      },
+      "eligibility": {
+        "label_ru": "Применимость",
+        "description_ru": "Значение из namespace fix_eligibility в state-model.json."
+      },
+      "status": {
+        "label_ru": "Состояние",
+        "description_ru": "Значение из namespace fix_status в state-model.json."
+      }
+    }
+  },
+  "batch_policy": {
+    "label_ru": "Политика пакетного применения",
+    "description_ru": "Предусловия всех выбранных правок проверяются относительно одной неизменяемой исходной версии; результат фиксируется отдельно для каждой карточки.",
+    "atomicity": "PER_FIX",
+    "precheck_against_original_snapshot": true,
+    "cross_fix_overlap_check_required": true,
+    "non_conflicting_fixes_may_continue": true,
+    "full_review_after_any_applied_fix": true
+  }
+}

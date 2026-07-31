@@ -1,0 +1,1093 @@
+import json
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from safe_fix_engine import (  # noqa: E402
+    DEFAULT_STATE_MACHINE_PATH,
+    FixConflictError,
+    InvalidTransitionError,
+    ProtectedFragmentError,
+    ProtectedSpan,
+    SourceMaterial,
+    SourceFormatError,
+    StaleFixError,
+    UnknownFindingError,
+    UnknownFixError,
+    UnsafeContentChangeError,
+    ValidationError,
+    apply_fixes,
+    approve_fixes,
+    calculate_source_version,
+    load_state_machine,
+    parse_fixes,
+    preview_fixes,
+    transition_fix,
+)
+
+
+FIXTURES = ROOT / "tests" / "fixtures"
+CASES_FIXTURE = FIXTURES / "safe-fix-cases.json"
+
+
+class SafeFixEngineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.machine = load_state_machine(DEFAULT_STATE_MACHINE_PATH)
+        cls.cases = json.loads(CASES_FIXTURE.read_text(encoding="utf-8"))
+        cls.source = cls.cases["source_text"]
+        cls.findings = cls.cases["findings"]
+        cls.fixes = parse_fixes(cls.cases["fixes"])
+        cls.by_id = {fix.id: fix for fix in cls.fixes}
+
+    def preview(self, *args, **kwargs):
+        kwargs.setdefault("protected_spans", [])
+        positional = list(args)
+        if positional and isinstance(positional[0], str):
+            positional[0] = SourceMaterial.from_text(positional[0])
+        return preview_fixes(*positional, **kwargs)
+
+    def apply(self, *args, **kwargs):
+        kwargs.setdefault("protected_spans", [])
+        positional = list(args)
+        if positional and isinstance(positional[0], str):
+            positional[0] = SourceMaterial.from_text(positional[0])
+        return apply_fixes(*positional, **kwargs)
+
+    def approve(self, previews):
+        return approve_fixes(
+            previews,
+            self.machine,
+            [preview.fix.id for preview in previews],
+        )
+
+    def make_fix(
+        self,
+        source,
+        before,
+        after,
+        *,
+        safety_class="LANGUAGE_UNAMBIGUOUS",
+        paragraph=1,
+    ):
+        return parse_fixes(
+            [
+                {
+                    "id": "FIX-99",
+                    "finding_id": "F-99",
+                    "source_version": calculate_source_version(
+                        SourceMaterial.from_text(source)
+                    ),
+                    "locator": {
+                        "paragraph": paragraph,
+                        "exact": before,
+                        "occurrence": 1,
+                    },
+                    "before": before,
+                    "after": after,
+                    "safety_class": safety_class,
+                    "eligibility": "SAFE",
+                    "status": "PROPOSED",
+                }
+            ]
+        )[0]
+
+    def claim_finding(
+        self,
+        exact,
+        *,
+        scope="CLAIM",
+        paragraph=1,
+        occurrence=1,
+        resolution="OPEN",
+        claim_support="NOT_SUPPORTED_IN_PACKAGE",
+    ):
+        return {
+            "resolution": resolution,
+            "claim_support": claim_support,
+            "claim_span": {
+                "scope": scope,
+                "locator": {
+                    "paragraph": paragraph,
+                    "exact": exact,
+                    "occurrence": occurrence,
+                },
+            },
+        }
+
+    def test_state_machine_contract_loads(self):
+        self.assertEqual(self.machine.schema_version, "1.1")
+        self.assertEqual(self.machine.initial_status, "PROPOSED")
+        self.assertEqual(
+            self.machine.terminal_statuses,
+            {"APPLIED", "REJECTED", "STALE", "CONFLICT", "SKIPPED"},
+        )
+
+    def test_incompatible_state_machine_is_rejected(self):
+        data = json.loads(DEFAULT_STATE_MACHINE_PATH.read_text(encoding="utf-8"))
+        data["transitions"]["PROPOSED"].append("APPLIED")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "invalid-machine.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(ValidationError):
+                load_state_machine(path)
+
+    def test_source_version_is_exact_utf8_lf_sha256(self):
+        self.assertEqual(
+            calculate_source_version(SourceMaterial.from_text(self.source)),
+            self.cases["source_version"],
+        )
+        self.assertNotEqual(
+            calculate_source_version(
+                SourceMaterial.from_text(self.source + "\n")
+            ),
+            self.cases["source_version"],
+        )
+        self.assertNotEqual(
+            calculate_source_version(
+                SourceMaterial.from_text(
+                    self.source.replace("Контекст", "Контекст ")
+                )
+            ),
+            self.cases["source_version"],
+        )
+        self.assertEqual(
+            calculate_source_version(
+                SourceMaterial.from_text(
+                    self.source.replace("\n", "\r\n")
+                )
+            ),
+            self.cases["source_version"],
+        )
+        self.assertEqual(
+            calculate_source_version(
+                SourceMaterial.from_text(
+                    self.source.replace("\n", "\r")
+                )
+            ),
+            self.cases["source_version"],
+        )
+
+    def test_source_input_basis_must_be_explicit(self):
+        with self.assertRaises(SourceFormatError):
+            calculate_source_version(self.source)
+
+        malformed_url = SourceMaterial(
+            text=self.source,
+            input_type="URL",
+            extraction_basis="FULL_HTML_PAGE",
+            excluded_regions=(),
+        )
+        with self.assertRaises(SourceFormatError):
+            calculate_source_version(malformed_url)
+
+        url_material = SourceMaterial.from_url_author_text(self.source)
+        self.assertEqual(
+            calculate_source_version(url_material),
+            self.cases["source_version"],
+        )
+
+    def test_source_input_basis_cannot_change_after_preview(self):
+        preview = self.preview(
+            self.source,
+            self.fixes,
+            self.findings,
+            self.machine,
+            ["FIX-01"],
+        )
+        approved = self.approve(preview)
+        with self.assertRaises(SourceFormatError):
+            apply_fixes(
+                SourceMaterial.from_docx_text(self.source),
+                approved,
+                self.findings,
+                self.machine,
+                protected_spans=[],
+            )
+
+    def test_protected_spans_must_be_explicit(self):
+        with self.assertRaisesRegex(
+            ValidationError,
+            "protected_spans must be supplied",
+        ):
+            preview_fixes(
+                SourceMaterial.from_text(self.source),
+                self.fixes,
+                self.findings,
+                self.machine,
+                ["FIX-01"],
+            )
+
+    def test_preview_uses_paragraph_and_occurrence(self):
+        previews = self.preview(
+            self.source,
+            self.fixes,
+            self.findings,
+            self.machine,
+            ["FIX-02"],
+        )
+        self.assertEqual(len(previews), 1)
+        self.assertEqual(previews[0].fix.status, "PREVIEWED")
+        self.assertEqual(
+            self.source[previews[0].start : previews[0].end],
+            "Время сократилось до двух минут.",
+        )
+        first_position = self.source.index("Время сократилось до двух минут.")
+        self.assertGreater(previews[0].start, first_position)
+
+    def test_preview_rejects_stale_source(self):
+        with self.assertRaises(StaleFixError):
+            self.preview(
+                self.source + "\n",
+                self.fixes,
+                self.findings,
+                self.machine,
+                ["FIX-01"],
+            )
+
+    def test_preview_detects_ambiguous_locator(self):
+        with self.assertRaises(FixConflictError):
+            self.preview(
+                self.source,
+                self.fixes,
+                self.findings,
+                self.machine,
+                ["FIX-04"],
+            )
+
+    def test_preview_detects_overlapping_fixes(self):
+        with self.assertRaises(FixConflictError):
+            self.preview(
+                self.source,
+                self.fixes,
+                self.findings,
+                self.machine,
+                ["FIX-05", "FIX-06"],
+            )
+
+    def test_preview_does_not_change_protected_fragment(self):
+        fix = self.by_id["FIX-01"]
+        start = self.source.index(fix.before)
+        protected = ProtectedSpan(
+            start=start,
+            end=start + len(fix.before),
+            kind="прямая цитата",
+        )
+        with self.assertRaises((ProtectedFragmentError, UnsafeContentChangeError)):
+            self.preview(
+                self.source,
+                self.fixes,
+                self.findings,
+                self.machine,
+                ["FIX-01"],
+                protected_spans=[protected],
+            )
+
+    def test_preview_rejects_new_numeric_value(self):
+        unsafe = replace(
+            self.by_id["FIX-03"],
+            after=" на 40%",
+        )
+        with self.assertRaises(UnsafeContentChangeError):
+            self.preview(
+                self.source,
+                [unsafe],
+                self.findings,
+                self.machine,
+            )
+
+    def test_preview_rejects_url_absent_from_source(self):
+        unsafe = replace(
+            self.by_id["FIX-01"],
+            after="Подробнее: https://example.com/new-source",
+        )
+        with self.assertRaises(UnsafeContentChangeError):
+            self.preview(
+                self.source,
+                [unsafe],
+                self.findings,
+                self.machine,
+            )
+
+    def test_existing_url_is_automatically_protected(self):
+        source = "Подробнее: https://trusted.example/path"
+        before = "https://trusted.example/path"
+        fix = self.make_fix(
+            source,
+            before,
+            "",
+            safety_class="REMOVE_UNSUPPORTED_CLAIM",
+        )
+        with self.assertRaises(ProtectedFragmentError):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": "OPEN"},
+                self.machine,
+            )
+
+    def test_new_url_requires_exact_source_match(self):
+        source = "Подробнее https://trusted.example.evil/path"
+        before = "Подробнее"
+        fix = self.make_fix(
+            source,
+            before,
+            "Подробнее: https://trusted.example",
+            safety_class="ADD_EXISTING_ATTRIBUTION",
+        )
+        with self.assertRaises(UnsafeContentChangeError):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": "OPEN"},
+                self.machine,
+            )
+
+    def test_quantitative_changes_are_not_safe(self):
+        cases = [
+            (
+                "Выручка 10 млн, затраты 20 млн",
+                "Выручка 20 млн, затраты 10 млн",
+                "LANGUAGE_UNAMBIGUOUS",
+            ),
+            (
+                "Показатель −10 млн",
+                "Показатель 10 млн",
+                "LANGUAGE_UNAMBIGUOUS",
+            ),
+            (
+                "Масса 10 кг",
+                "Масса 10 тонн",
+                "LANGUAGE_UNAMBIGUOUS",
+            ),
+            (
+                "Срок — две минуты",
+                "Срок — три минуты",
+                "LANGUAGE_UNAMBIGUOUS",
+            ),
+            (
+                "Выручка выросла на 40%",
+                "Выручка выросла",
+                "REMOVE_UNSUPPORTED_PART",
+            ),
+        ]
+        for before, after, safety_class in cases:
+            with self.subTest(before=before, after=after):
+                fix = self.make_fix(
+                    before,
+                    before,
+                    after,
+                    safety_class=safety_class,
+                )
+                with self.assertRaises(UnsafeContentChangeError):
+                    self.preview(
+                        before,
+                        [fix],
+                        {"F-99": "OPEN"},
+                        self.machine,
+                    )
+
+    def test_complete_unsupported_numeric_claim_can_be_removed(self):
+        source = "Выручка выросла на 40%."
+        fix = self.make_fix(
+            source,
+            source,
+            "",
+            safety_class="REMOVE_UNSUPPORTED_CLAIM",
+        )
+        previews = self.preview(
+            source,
+            [fix],
+            {"F-99": self.claim_finding(source)},
+            self.machine,
+        )
+        self.assertEqual(previews[0].fix.status, "PREVIEWED")
+
+    def test_percentage_typography_preserves_value(self):
+        source = "Рост составил 40 %."
+        fix = self.make_fix(
+            source,
+            "40 %",
+            "40%",
+            safety_class="TYPOGRAPHY_ONLY",
+        )
+        previews = self.preview(
+            source,
+            [fix],
+            {"F-99": "OPEN"},
+            self.machine,
+        )
+        self.assertEqual(previews[0].fix.status, "PREVIEWED")
+
+    def test_compound_numbers_dates_units_and_signs_cannot_change(self):
+        cases = [
+            ("Срок — двадцать пять минут", "Срок — тридцать пять минут"),
+            ("Длина — 10 м", "Длина — 10 км"),
+            ("Запуск — 1 мая", "Запуск — 1 июня"),
+            ("Результат — –10 млн", "Результат — 10 млн"),
+            ("Порог <10%.", "Порог >10%."),
+            ("Сумма 10 тыс. ₽.", "Сумма 10 тыс. $."),
+            ("Задержка 10 мс.", "Задержка 10 с."),
+            ("Период — I полугодие.", "Период — V полугодие."),
+        ]
+        for before, after in cases:
+            with self.subTest(before=before):
+                fix = self.make_fix(before, before, after)
+                with self.assertRaises(UnsafeContentChangeError):
+                    self.preview(
+                        before,
+                        [fix],
+                        {"F-99": "OPEN"},
+                        self.machine,
+                    )
+
+    def test_numeric_fragment_cannot_pose_as_complete_claim(self):
+        source = "Выручка выросла на 40%."
+        fix = self.make_fix(
+            source,
+            "40%",
+            "",
+            safety_class="REMOVE_UNSUPPORTED_CLAIM",
+        )
+        with self.assertRaises(UnsafeContentChangeError):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": self.claim_finding(source)},
+                self.machine,
+            )
+
+    def test_numeric_claim_cannot_be_replaced_with_blank_paragraph(self):
+        source = "Выручка выросла на 40%."
+        fix = self.make_fix(
+            source,
+            source,
+            "\n\n",
+            safety_class="REMOVE_UNSUPPORTED_CLAIM",
+        )
+        with self.assertRaises(UnsafeContentChangeError):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": self.claim_finding(source)},
+                self.machine,
+            )
+
+    def test_linked_unsupported_numeric_subclaim_can_be_removed(self):
+        source = (
+            "Продажи выросли на 40%, "
+            "выручка составила 10 млн."
+        )
+        fix = self.make_fix(
+            source,
+            source,
+            "Выручка составила 10 млн.",
+            safety_class="REMOVE_UNSUPPORTED_PART",
+        )
+        finding = self.claim_finding(
+            "Продажи выросли на 40%, ",
+            scope="SUBCLAIM",
+        )
+        previews = self.preview(
+            source,
+            [fix],
+            {"F-99": finding},
+            self.machine,
+        )
+        approved = self.approve(previews)
+        result = self.apply(
+            source,
+            approved,
+            {"F-99": finding},
+            self.machine,
+        )
+        self.assertEqual(result.text, "Выручка составила 10 млн.")
+
+    def test_supported_url_forms_are_automatically_protected(self):
+        for url in (
+            "www.example.com/path",
+            "mailto:editor@example.com",
+            "//cdn.example.com/file",
+        ):
+            with self.subTest(url=url):
+                source = f"Подробнее: {url}"
+                fix = self.make_fix(
+                    source,
+                    url,
+                    "",
+                    safety_class="REMOVE_UNSUPPORTED_CLAIM",
+                )
+                with self.assertRaises(ProtectedFragmentError):
+                    self.preview(
+                        source,
+                        [fix],
+                        {"F-99": "OPEN"},
+                        self.machine,
+                    )
+
+    def test_edit_around_unchanged_url_is_allowed(self):
+        source = "Подробнее: https://example.com/path."
+        fix = self.make_fix(
+            source,
+            source,
+            "Подробнее — https://example.com/path!",
+        )
+        previews = self.preview(
+            source,
+            [fix],
+            {"F-99": "OPEN"},
+            self.machine,
+        )
+        self.assertEqual(previews[0].fix.status, "PREVIEWED")
+
+    def test_edit_around_unchanged_brand_is_allowed(self):
+        source = "Компания ACME работает."
+        fix = self.make_fix(
+            source,
+            source,
+            "Компания ACME работает!",
+        )
+        previews = self.preview(
+            source,
+            [fix],
+            {"F-99": "OPEN"},
+            self.machine,
+        )
+        self.assertEqual(previews[0].fix.status, "PREVIEWED")
+
+    def test_protected_brand_cannot_be_duplicated(self):
+        source = "Компания ACME работает."
+        fix = self.make_fix(
+            source,
+            source,
+            "Компания ACME ACME работает.",
+        )
+        with self.assertRaises(ProtectedFragmentError):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": "OPEN"},
+                self.machine,
+            )
+
+    def test_unmarked_uppercase_brand_is_automatically_protected(self):
+        source = "Компания ACME работает."
+        fix = self.make_fix(
+            source,
+            "ACME",
+            "EVIL",
+        )
+        with self.assertRaises((ProtectedFragmentError, UnsafeContentChangeError)):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": "OPEN"},
+                self.machine,
+            )
+
+    def test_stronger_guarantee_and_new_paragraph_are_rejected(self):
+        cases = [
+            (
+                "Сервис работает",
+                "Сервис гарантирует безошибочную работу",
+            ),
+            (
+                "Сервис работает",
+                "Сервис работает\n\nБез ограничений",
+            ),
+        ]
+        for before, after in cases:
+            with self.subTest(after=after):
+                fix = self.make_fix(before, before, after)
+                with self.assertRaises(UnsafeContentChangeError):
+                    self.preview(
+                        before,
+                        [fix],
+                        {"F-99": "OPEN"},
+                        self.machine,
+                    )
+
+    def test_card_payload_cannot_change_after_preview(self):
+        preview = self.preview(
+            self.source,
+            self.fixes,
+            self.findings,
+            self.machine,
+            ["FIX-01"],
+        )[0]
+        tampered = replace(
+            preview,
+            fix=replace(
+                preview.fix,
+                after="Сервис гарантирует безошибочную работу.",
+            ),
+        )
+        with self.assertRaisesRegex(ValidationError, "payload changed"):
+            approve_fixes([tampered], self.machine, [tampered.fix.id])
+
+        tampered_manifest = replace(
+            preview,
+            protected_manifest_digest="sha256:" + ("0" * 64),
+        )
+        with self.assertRaisesRegex(ValidationError, "payload changed"):
+            approve_fixes(
+                [tampered_manifest],
+                self.machine,
+                [tampered_manifest.fix.id],
+            )
+
+    def test_crlf_source_rejects_noncanonical_protected_offsets(self):
+        source = "Первый абзац.\r\n\r\nБренд LINE."
+        before = "Бренд LINE"
+        fix = self.make_fix(
+            source,
+            before,
+            "Бренд Line",
+            paragraph=2,
+        )
+        start = source.index(before)
+        with self.assertRaises(SourceFormatError):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": "OPEN"},
+                self.machine,
+                protected_spans=[
+                    ProtectedSpan(start, start + len(before), "бренд")
+                ],
+            )
+
+    def test_unknown_fix_and_finding_are_rejected(self):
+        with self.assertRaises(UnknownFixError):
+            self.preview(
+                self.source,
+                self.fixes,
+                self.findings,
+                self.machine,
+                ["FIX-404"],
+            )
+        with self.assertRaises(UnknownFindingError):
+            self.preview(
+                self.source,
+                self.fixes,
+                self.findings,
+                self.machine,
+                ["FIX-07"],
+            )
+
+    def test_direct_proposed_to_applied_is_forbidden(self):
+        with self.assertRaises(InvalidTransitionError):
+            transition_fix(self.by_id["FIX-01"], "APPLIED", self.machine)
+
+    def test_preview_then_approval_is_required(self):
+        previews = self.preview(
+            self.source,
+            self.fixes,
+            self.findings,
+            self.machine,
+            ["FIX-01"],
+        )
+        approved = self.approve([previews[0]])
+        self.assertEqual(approved[0].fix.status, "APPROVED")
+
+        with self.assertRaises(InvalidTransitionError):
+            self.apply(
+                self.source,
+                [previews[0]],
+                self.findings,
+                self.machine,
+            )
+
+    def test_approval_requires_explicit_confirmed_fix_ids(self):
+        previews = self.preview(
+            self.source,
+            self.fixes,
+            self.findings,
+            self.machine,
+            ["FIX-01", "FIX-02"],
+        )
+        with self.assertRaisesRegex(ValidationError, "explicit user-confirmed"):
+            approve_fixes(previews, self.machine)
+        approved = approve_fixes(
+            previews,
+            self.machine,
+            ["FIX-02"],
+        )
+        self.assertEqual(
+            [receipt.fix.id for receipt in approved],
+            ["FIX-02"],
+        )
+
+        forged_status = replace(
+            previews[0],
+            fix=replace(previews[0].fix, status="APPROVED"),
+        )
+        with self.assertRaisesRegex(ValidationError, "payload changed"):
+            self.apply(
+                self.source,
+                [forged_status],
+                self.findings,
+                self.machine,
+            )
+
+    def test_apply_uses_original_spans_in_reverse_order(self):
+        previews = self.preview(
+            self.source,
+            self.fixes,
+            self.findings,
+            self.machine,
+            ["FIX-01", "FIX-02", "FIX-03"],
+        )
+        approved = self.approve(previews)
+        result = self.apply(
+            self.source,
+            approved,
+            self.findings,
+            self.machine,
+        )
+
+        self.assertEqual(
+            result.text,
+            (
+                "Контекст проекта.\n\n"
+                "Результат формируется за две минуты. "
+                "Результат формируется за две минуты.\n\n"
+                "Сервис обслужил 150 тысяч посетителей.\n\n"
+                "Финальный абзац."
+            ),
+        )
+        self.assertEqual(
+            [outcome.fix.status for outcome in result.outcomes],
+            ["APPLIED", "APPLIED", "APPLIED"],
+        )
+        self.assertEqual(
+            result.source_version,
+            calculate_source_version(SourceMaterial.from_text(result.text)),
+        )
+
+    def test_apply_marks_stale_without_changing_text(self):
+        preview = self.preview(
+            self.source,
+            self.fixes,
+            self.findings,
+            self.machine,
+            ["FIX-01"],
+        )
+        approved = self.approve(preview)
+        changed_source = self.source + "\n"
+        result = self.apply(
+            changed_source,
+            approved,
+            self.findings,
+            self.machine,
+        )
+        self.assertEqual(result.text, changed_source)
+        self.assertEqual(result.outcomes[0].fix.status, "STALE")
+
+    def test_apply_marks_ambiguous_locator_as_conflict(self):
+        approved_card_without_receipt = replace(
+            self.by_id["FIX-04"],
+            status="APPROVED",
+        )
+        with self.assertRaises(ValidationError):
+            self.apply(
+                self.source,
+                [approved_card_without_receipt],
+                self.findings,
+                self.machine,
+            )
+
+    def test_apply_marks_overlapping_fixes_as_conflict(self):
+        first = self.approve(
+            self.preview(
+                self.source,
+                self.fixes,
+                self.findings,
+                self.machine,
+                ["FIX-05"],
+            )
+        )
+        second = self.approve(
+            self.preview(
+                self.source,
+                self.fixes,
+                self.findings,
+                self.machine,
+                ["FIX-06"],
+            )
+        )
+        approved = first + second
+        result = self.apply(
+            self.source,
+            approved,
+            self.findings,
+            self.machine,
+        )
+        self.assertEqual(result.text, self.source)
+        self.assertEqual(
+            {outcome.fix.status for outcome in result.outcomes},
+            {"CONFLICT"},
+        )
+
+    def test_apply_skips_closed_finding(self):
+        approved = self.approve(
+            self.preview(
+                self.source,
+                self.fixes,
+                self.findings,
+                self.machine,
+                ["FIX-01"],
+            )
+        )
+        closed_findings = dict(self.findings)
+        closed_findings["F-01"] = "RESOLVED"
+        result = self.apply(
+            self.source,
+            approved,
+            closed_findings,
+            self.machine,
+        )
+        self.assertEqual(result.text, self.source)
+        self.assertEqual(result.outcomes[0].fix.status, "SKIPPED")
+
+    def test_apply_rechecks_protected_fragment(self):
+        start = self.source.index("Контекст")
+        protected = ProtectedSpan(
+            start=start,
+            end=start + len("Контекст"),
+            kind="защищённый фрагмент",
+        )
+        preview = self.preview(
+            self.source,
+            self.fixes,
+            self.findings,
+            self.machine,
+            ["FIX-01"],
+            protected_spans=[protected],
+        )
+        approved = self.approve(preview)
+        with self.assertRaises(ProtectedFragmentError):
+            self.apply(
+                self.source,
+                approved,
+                self.findings,
+                self.machine,
+                protected_spans=[],
+            )
+
+    def test_terminal_status_cannot_transition(self):
+        for terminal_status in self.machine.terminal_statuses:
+            terminal_fix = replace(self.by_id["FIX-01"], status=terminal_status)
+            with self.subTest(status=terminal_status):
+                with self.assertRaises(InvalidTransitionError):
+                    transition_fix(terminal_fix, "PREVIEWED", self.machine)
+
+    def test_protected_token_cannot_be_embedded_in_a_new_name(self):
+        source = "Продукт acmebrand работает."
+        before = "acmebrand"
+        start = source.index(before)
+        fix = self.make_fix(source, before, "acmebrandPlus")
+        with self.assertRaises(ProtectedFragmentError):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": "OPEN"},
+                self.machine,
+                protected_spans=[
+                    ProtectedSpan(start, start + len(before), "BRAND")
+                ],
+            )
+
+    def test_redistributed_line_breaks_cannot_create_a_paragraph(self):
+        cases = [
+            (
+                "первая\nвторая\nтретья",
+                "первая\n\nвторая третья",
+            ),
+            (
+                "Первая\nстрока.",
+                "Первая строка\n.",
+            ),
+        ]
+        for source, after in cases:
+            with self.subTest(after=after):
+                fix = self.make_fix(source, source, after)
+                with self.assertRaisesRegex(
+                    UnsafeContentChangeError,
+                    "paragraph or line boundaries",
+                ):
+                    self.preview(
+                        source,
+                        [fix],
+                        {"F-99": "OPEN"},
+                        self.machine,
+                    )
+
+    def test_semantic_predicate_changes_and_new_entities_are_not_language_fixes(
+        self,
+    ):
+        cases = [
+            ("Сервис гарантирует ответ", "Сервис гарантирует прибыль"),
+            ("Сервис работает", "Сервис исключает ошибки"),
+            ("Сервис работает", "Сервис GigaChat работает"),
+        ]
+        for before, after in cases:
+            with self.subTest(after=after):
+                fix = self.make_fix(before, before, after)
+                with self.assertRaises(UnsafeContentChangeError):
+                    self.preview(
+                        before,
+                        [fix],
+                        {"F-99": "OPEN"},
+                        self.machine,
+                    )
+
+    def test_sign_fraction_month_and_quarter_changes_are_not_safe(self):
+        cases = [
+            ("Показатель – 10", "Показатель 10"),
+            ("Показатель -$10", "Показатель $10"),
+            ("Срок — тремя днями", "Срок — четырьмя днями"),
+            ("Запуск в мае", "Запуск в июне"),
+            ("Запуск в I квартале", "Запуск в V квартале"),
+        ]
+        for before, after in cases:
+            with self.subTest(before=before):
+                fix = self.make_fix(
+                    before,
+                    before,
+                    after,
+                    safety_class="WEAKEN_TO_SUPPORTED",
+                )
+                with self.assertRaises(UnsafeContentChangeError):
+                    self.preview(
+                        before,
+                        [fix],
+                        {
+                            "F-99": {
+                                "resolution": "OPEN",
+                                "claim_support": (
+                                    "PARTIALLY_SUPPORTED_IN_PACKAGE"
+                                ),
+                            }
+                        },
+                        self.machine,
+                    )
+
+        fraction_source = "Доля составила ½."
+        fraction_fix = self.make_fix(
+            fraction_source,
+            fraction_source,
+            "",
+            safety_class="REMOVE_UNSUPPORTED_CLAIM",
+        )
+        with self.assertRaisesRegex(
+            UnsafeContentChangeError,
+            "claim_span",
+        ):
+            self.preview(
+                fraction_source,
+                [fraction_fix],
+                {
+                    "F-99": {
+                        "resolution": "OPEN",
+                        "claim_support": "NOT_SUPPORTED_IN_PACKAGE",
+                    }
+                },
+                self.machine,
+            )
+
+    def test_equivalent_quantity_format_and_inflection_are_safe(self):
+        cases = [
+            ("Объём — 150 тыс.", "Объём — 150 000"),
+            ("Получено 2 заявка.", "Получено 2 заявки."),
+            ("Рост составил 40,0%.", "Рост составил 40%."),
+            ("Сумма — 1 000,00 ₽.", "Сумма — 1000 ₽."),
+        ]
+        for before, after in cases:
+            with self.subTest(before=before):
+                fix = self.make_fix(before, before, after)
+                previews = self.preview(
+                    before,
+                    [fix],
+                    {"F-99": "OPEN"},
+                    self.machine,
+                )
+                self.assertEqual(previews[0].fix.status, "PREVIEWED")
+
+    def test_duplicate_quantity_is_removed_from_linked_subclaim_only(self):
+        source = "Неподтверждено 40%, подтверждено 40%."
+        fix = self.make_fix(
+            source,
+            source,
+            "Подтверждено 40%.",
+            safety_class="REMOVE_UNSUPPORTED_PART",
+        )
+        finding = self.claim_finding(
+            "Неподтверждено 40%, ",
+            scope="SUBCLAIM",
+            claim_support="PARTIALLY_SUPPORTED_IN_PACKAGE",
+        )
+        previews = self.preview(
+            source,
+            [fix],
+            {"F-99": finding},
+            self.machine,
+        )
+        self.assertEqual(previews[0].fix.status, "PREVIEWED")
+
+    def test_supported_claim_cannot_be_removed(self):
+        source = "Выручка выросла на 40%."
+        fix = self.make_fix(
+            source,
+            source,
+            "",
+            safety_class="REMOVE_UNSUPPORTED_CLAIM",
+        )
+        finding = self.claim_finding(
+            source,
+            claim_support="SUPPORTED_IN_PACKAGE",
+        )
+        with self.assertRaisesRegex(
+            UnsafeContentChangeError,
+            "fully unsupported",
+        ):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": finding},
+                self.machine,
+            )
+
+    def test_confirmed_quantity_allows_equivalent_formatting_only(self):
+        source = "Диапазон — 1–2 минуты."
+        protected_text = "1–2 минуты"
+        start = source.index(protected_text)
+        fix = self.make_fix(
+            source,
+            source,
+            "Диапазон — одну-две минуты.",
+        )
+        previews = self.preview(
+            source,
+            [fix],
+            {"F-99": "OPEN"},
+            self.machine,
+            protected_spans=[
+                ProtectedSpan(
+                    start,
+                    start + len(protected_text),
+                    "CONFIRMED_QUANTITY",
+                )
+            ],
+        )
+        self.assertEqual(previews[0].fix.status, "PREVIEWED")
+
+
+if __name__ == "__main__":
+    unittest.main()
