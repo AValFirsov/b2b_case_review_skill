@@ -4,9 +4,9 @@
     "input_status": "COMPLETE",
     "claim": "ИИ-консультант формирует рекомендации за одну-две минуты.",
     "evidence": "Источник сообщает, что рекомендации формируются за одну-две минуты.",
-    "expected_support": "SUPPORTED",
+    "expected_support": "SUPPORTED_IN_PACKAGE",
     "expected_content_status": "READY",
-    "expected_approval_status": "UNCONFIRMED",
+    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Совпадают объект, метрика и абсолютное значение."
   },
   {
@@ -14,9 +14,9 @@
     "input_status": "COMPLETE",
     "claim": "Время поиска сократилось до одной-двух минут.",
     "evidence": "Источник сообщает только конечное время: одна-две минуты.",
-    "expected_support": "PARTIALLY_SUPPORTED",
+    "expected_support": "PARTIALLY_SUPPORTED_IN_PACKAGE",
     "expected_content_status": "REVISION_REQUIRED",
-    "expected_approval_status": "UNCONFIRMED",
+    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Конечное значение подтверждено, исходная база и факт сокращения — нет."
   },
   {
@@ -24,9 +24,9 @@
     "input_status": "COMPLETE",
     "claim": "Сервис обслужил 150 тысяч посетителей без сбоев.",
     "evidence": "Источник подтверждает аудиторию 150 тысяч посетителей, но не содержит SLA, логов или числа ошибок.",
-    "expected_support": "PARTIALLY_SUPPORTED",
+    "expected_support": "PARTIALLY_SUPPORTED_IN_PACKAGE",
     "expected_content_status": "REVISION_REQUIRED",
-    "expected_approval_status": "UNCONFIRMED",
+    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Масштаб нагрузки не подтверждает отсутствие сбоев."
   },
   {
@@ -34,9 +34,9 @@
     "input_status": "COMPLETE",
     "claim": "Использование продукта обеспечило клиенту технологическую независимость.",
     "evidence": "Связана только официальная страница с возможностями продукта; факт использования и результат клиента не описаны.",
-    "expected_support": "UNSUPPORTED",
+    "expected_support": "NOT_SUPPORTED_IN_PACKAGE",
     "expected_content_status": "REVISION_REQUIRED",
-    "expected_approval_status": "UNCONFIRMED",
+    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Документация продукта не доказывает внедрение и бизнес-результат."
   },
   {
@@ -44,9 +44,9 @@
     "input_status": "COMPLETE",
     "claim": "ИИ-консультанты стали новым стандартом онлайн-ретейла.",
     "evidence": "В кейсе описан один проект без исследования рынка.",
-    "expected_support": "UNSUPPORTED",
+    "expected_support": "NOT_SUPPORTED_IN_PACKAGE",
     "expected_content_status": "REVISION_REQUIRED",
-    "expected_approval_status": "UNCONFIRMED",
+    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Один кейс не подтверждает массовый тренд."
   },
   {
@@ -54,9 +54,9 @@
     "input_status": "COMPLETE",
     "claim": "Выручка выросла на 20%.",
     "evidence": "Явная публичная ссылка из кейса возвращает 404.",
-    "expected_support": "UNSUPPORTED",
+    "expected_support": "NOT_SUPPORTED_IN_PACKAGE",
     "expected_content_status": "REVISION_REQUIRED",
-    "expected_approval_status": "UNCONFIRMED",
+    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Неработающая публичная ссылка — дефект контента, а не физическая блокировка входа."
   },
   {
@@ -66,7 +66,7 @@
     "evidence": "Критический связанный документ требует доступ, которого у проверяющего нет.",
     "expected_support": null,
     "expected_content_status": "BLOCKED_BY_INPUT",
-    "expected_approval_status": "UNCONFIRMED",
+    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Физически недоступный обязательный источник не оценивается как ложное доказательство."
   },
   {
@@ -74,9 +74,9 @@
     "input_status": "COMPLETE",
     "claim": "Компания внедрила решение.",
     "evidence": "Факт подробно описан в связанном кейсе поставщика с названным клиентом и проектом.",
-    "expected_support": "SUPPORTED",
+    "expected_support": "SUPPORTED_IN_PACKAGE",
     "expected_content_status": "READY",
-    "expected_approval_status": "UNCONFIRMED",
+    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Отсутствие сведений о согласовании не мешает содержательной проверке."
   },
   {
@@ -84,9 +84,9 @@
     "input_status": "COMPLETE",
     "claim": "Конверсия выросла на 30%.",
     "evidence": "Та же фраза повторена в лиде и основном тексте без данных, методики, цитаты или ссылки.",
-    "expected_support": "UNSUPPORTED",
+    "expected_support": "NOT_SUPPORTED_IN_PACKAGE",
     "expected_content_status": "REVISION_REQUIRED",
-    "expected_approval_status": "UNCONFIRMED",
+    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Повторение утверждения внутри кейса не является доказательством."
   }
 ]

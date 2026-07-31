@@ -1,0 +1,118 @@
+{
+  "schema_version": "1.1",
+  "input_status": "COMPLETE",
+  "material_type": "IMPLEMENTATION_CASE",
+  "mandatory_criteria_not_assessed": 0,
+  "user_declared_approvals_not_required": false,
+  "approvals": [],
+  "mandatory_approvals_total": 0,
+  "mandatory_approvals_confirmed": 0,
+  "claims": [
+    {
+      "id": "CLM-01",
+      "type": "FACT",
+      "support": "SUPPORTED_IN_PACKAGE",
+      "conflict_type": "NONE",
+      "source_ids": [
+        "SRC-01"
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "id": "SRC-01",
+      "type": "CLIENT_PRIMARY",
+      "access": "IN_PACKAGE",
+      "claim_ids": [
+        "CLM-01"
+      ]
+    }
+  ],
+  "findings": [
+    {
+      "id": "F-01",
+      "rule_ids": [
+        "LANG-01"
+      ],
+      "category": "LANGUAGE",
+      "location": "Абзац 2",
+      "fragment": "тестовый фрагмент",
+      "problem": "Нужна однозначная пунктуационная правка",
+      "risk": "Снижается читаемость",
+      "action": "Исправить пунктуацию",
+      "severity": "SUGGESTION",
+      "resolution": "OPEN",
+      "requires_human_decision": false,
+      "owner": "EDITOR",
+      "claim_ids": [
+        "CLM-01"
+      ],
+      "source_ids": [
+        "SRC-01"
+      ],
+      "gate_ids": [],
+      "confidence": "HIGH",
+      "safe_fix_ids": [
+        "FIX-01"
+      ]
+    }
+  ],
+  "gates": [],
+  "safe_fixes": [
+    {
+      "id": "FIX-01",
+      "finding_id": "F-01",
+      "source_version": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "locator": "paragraph-2",
+      "before": "тестовый фрагмент",
+      "after": "исправленный фрагмент",
+      "safety_class": "LANGUAGE_UNAMBIGUOUS",
+      "eligibility": "SAFE",
+      "status": "PROPOSED"
+    }
+  ],
+  "score": {
+    "status": "FINAL",
+    "categories": [
+      {
+        "id": "EVIDENCE",
+        "awarded": 40,
+        "maximum": 40
+      },
+      {
+        "id": "ARCHITECTURE",
+        "awarded": 20,
+        "maximum": 20
+      },
+      {
+        "id": "EDITORIAL_POLICY",
+        "awarded": 15,
+        "maximum": 15
+      },
+      {
+        "id": "TONE_OF_VOICE",
+        "awarded": 10,
+        "maximum": 10
+      },
+      {
+        "id": "LANGUAGE",
+        "awarded": 15,
+        "maximum": 15
+      }
+    ],
+    "total": 100,
+    "maximum": 100
+  },
+  "summary": {
+    "content_status": "READY_WITH_NOTES",
+    "approval_status": "NOT_PROVIDED",
+    "editorial_readiness": "CONDITIONAL",
+    "counts": {
+      "blockers": 0,
+      "important": 0,
+      "suggestions": 1,
+      "open_gates": 0,
+      "safe_fixes": 1
+    }
+  }
+}

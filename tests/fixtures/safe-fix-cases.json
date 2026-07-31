@@ -1,0 +1,141 @@
+{
+  "source_text": "Контекст проекта.\n\nВремя сократилось до двух минут. Время сократилось до двух минут.\n\nСервис обслужил 150 тысяч посетителей без сбоев.\n\nФинальный абзац.",
+  "source_version": "sha256:4dbe53997198a73269cb030c1ef4d1992a9047a8c10fbce003889226aecc2776",
+  "findings": {
+    "F-01": {
+      "resolution": "OPEN",
+      "claim_support": "PARTIALLY_SUPPORTED_IN_PACKAGE"
+    },
+    "F-02": {
+      "resolution": "OPEN",
+      "claim_support": "PARTIALLY_SUPPORTED_IN_PACKAGE"
+    },
+    "F-03": {
+      "resolution": "OPEN",
+      "claim_support": "PARTIALLY_SUPPORTED_IN_PACKAGE"
+    },
+    "F-04": {
+      "resolution": "OPEN",
+      "claim_support": "PARTIALLY_SUPPORTED_IN_PACKAGE"
+    },
+    "F-05": "OPEN",
+    "F-06": "RESOLVED"
+  },
+  "fixes": [
+    {
+      "id": "FIX-01",
+      "finding_id": "F-01",
+      "source_version": "sha256:4dbe53997198a73269cb030c1ef4d1992a9047a8c10fbce003889226aecc2776",
+      "locator": {
+        "paragraph": 2,
+        "exact": "Время сократилось до двух минут.",
+        "occurrence": 1
+      },
+      "before": "Время сократилось до двух минут.",
+      "after": "Результат формируется за две минуты.",
+      "safety_class": "WEAKEN_TO_SUPPORTED",
+      "eligibility": "SAFE",
+      "status": "PROPOSED"
+    },
+    {
+      "id": "FIX-02",
+      "finding_id": "F-02",
+      "source_version": "sha256:4dbe53997198a73269cb030c1ef4d1992a9047a8c10fbce003889226aecc2776",
+      "locator": {
+        "paragraph": 2,
+        "exact": "Время сократилось до двух минут.",
+        "occurrence": 2
+      },
+      "before": "Время сократилось до двух минут.",
+      "after": "Результат формируется за две минуты.",
+      "safety_class": "WEAKEN_TO_SUPPORTED",
+      "eligibility": "SAFE",
+      "status": "PROPOSED"
+    },
+    {
+      "id": "FIX-03",
+      "finding_id": "F-03",
+      "source_version": "sha256:4dbe53997198a73269cb030c1ef4d1992a9047a8c10fbce003889226aecc2776",
+      "locator": "paragraph-3",
+      "before": " без сбоев",
+      "after": "",
+      "safety_class": "REMOVE_UNSUPPORTED_PART",
+      "eligibility": "SAFE",
+      "status": "PROPOSED"
+    },
+    {
+      "id": "FIX-04",
+      "finding_id": "F-04",
+      "source_version": "sha256:4dbe53997198a73269cb030c1ef4d1992a9047a8c10fbce003889226aecc2776",
+      "locator": {
+        "paragraph": 2,
+        "exact": "Время сократилось до двух минут."
+      },
+      "before": "Время сократилось до двух минут.",
+      "after": "Результат формируется за две минуты.",
+      "safety_class": "WEAKEN_TO_SUPPORTED",
+      "eligibility": "SAFE",
+      "status": "PROPOSED"
+    },
+    {
+      "id": "FIX-05",
+      "finding_id": "F-04",
+      "source_version": "sha256:4dbe53997198a73269cb030c1ef4d1992a9047a8c10fbce003889226aecc2776",
+      "locator": {
+        "paragraph": 3,
+        "exact": "Сервис обслужил 150 тысяч посетителей без сбоев.",
+        "occurrence": 1
+      },
+      "before": "Сервис обслужил 150 тысяч посетителей без сбоев.",
+      "after": "Сервис обслужил 150 тысяч посетителей.",
+      "safety_class": "REMOVE_UNSUPPORTED_PART",
+      "eligibility": "SAFE",
+      "status": "PROPOSED"
+    },
+    {
+      "id": "FIX-06",
+      "finding_id": "F-05",
+      "source_version": "sha256:4dbe53997198a73269cb030c1ef4d1992a9047a8c10fbce003889226aecc2776",
+      "locator": {
+        "paragraph": 3,
+        "exact": "150 тысяч посетителей",
+        "occurrence": 1
+      },
+      "before": "150 тысяч посетителей",
+      "after": "150 тыс. посетителей",
+      "safety_class": "LANGUAGE_UNAMBIGUOUS",
+      "eligibility": "SAFE",
+      "status": "PROPOSED"
+    },
+    {
+      "id": "FIX-07",
+      "finding_id": "F-404",
+      "source_version": "sha256:4dbe53997198a73269cb030c1ef4d1992a9047a8c10fbce003889226aecc2776",
+      "locator": {
+        "paragraph": 4,
+        "exact": "Финальный",
+        "occurrence": 1
+      },
+      "before": "Финальный",
+      "after": "Заключительный",
+      "safety_class": "LANGUAGE_UNAMBIGUOUS",
+      "eligibility": "SAFE",
+      "status": "PROPOSED"
+    },
+    {
+      "id": "FIX-08",
+      "finding_id": "F-06",
+      "source_version": "sha256:4dbe53997198a73269cb030c1ef4d1992a9047a8c10fbce003889226aecc2776",
+      "locator": {
+        "paragraph": 4,
+        "exact": "Финальный",
+        "occurrence": 1
+      },
+      "before": "Финальный",
+      "after": "Заключительный",
+      "safety_class": "LANGUAGE_UNAMBIGUOUS",
+      "eligibility": "SAFE",
+      "status": "PROPOSED"
+    }
+  ]
+}

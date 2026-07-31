@@ -1,0 +1,2577 @@
+"""Deterministic preview and application of safe editorial fixes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, replace
+from decimal import Decimal, InvalidOperation
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Collection, Iterable, Mapping, Sequence
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_STATE_MACHINE_PATH = ROOT / "references" / "safe-fix-state-machine.json"
+
+_SOURCE_VERSION_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_EXPECTED_TERMINAL_STATUSES = frozenset(
+    {"APPLIED", "REJECTED", "STALE", "CONFLICT", "SKIPPED"}
+)
+_EXPECTED_TRANSITIONS = {
+    "PROPOSED": frozenset({"PREVIEWED"}),
+    "PREVIEWED": frozenset({"APPROVED", "REJECTED"}),
+    "APPROVED": frozenset({"APPLIED", "STALE", "CONFLICT", "SKIPPED"}),
+}
+_EXPECTED_SOURCE_FINGERPRINT = {
+    "algorithm": "SHA-256",
+    "encoding": "UTF-8",
+    "line_endings": "LF",
+    "whitespace_normalization": "NONE",
+    "unicode_normalization": "NONE",
+    "trimming": "NONE",
+}
+_STRING_LOCATOR_RE = re.compile(r"^paragraph-([1-9][0-9]*)$")
+_FIX_ID_RE = re.compile(r"^FIX-(?=[0-9]*[1-9])[0-9]+$")
+_FINDING_ID_RE = re.compile(r"^F-(?=[0-9]*[1-9])[0-9]+$")
+_URL_CANDIDATE_RE = re.compile(
+    r"(?i)(?<![\w@])(?:https?://|ftp://|//|www\.|mailto:|tel:)"
+    r"[^\s<>{}\[\]\"'«»]+"
+)
+_URL_TRAILING_PUNCTUATION = ".,;:!?]}>»”’"
+_NUMBER_WORD_VALUES = {
+    "ноль": 0,
+    "нулевой": 0,
+    "нулевая": 0,
+    "нулевое": 0,
+    "один": 1,
+    "одна": 1,
+    "одно": 1,
+    "одну": 1,
+    "одного": 1,
+    "одной": 1,
+    "одним": 1,
+    "одною": 1,
+    "первый": 1,
+    "первая": 1,
+    "первое": 1,
+    "первого": 1,
+    "первой": 1,
+    "два": 2,
+    "две": 2,
+    "двух": 2,
+    "двум": 2,
+    "двумя": 2,
+    "второй": 2,
+    "вторая": 2,
+    "второе": 2,
+    "второго": 2,
+    "три": 3,
+    "трёх": 3,
+    "трех": 3,
+    "тремя": 3,
+    "третий": 3,
+    "третья": 3,
+    "третье": 3,
+    "третьего": 3,
+    "четыре": 4,
+    "четырёх": 4,
+    "четырех": 4,
+    "четырьмя": 4,
+    "четвёртый": 4,
+    "четвертый": 4,
+    "четвёртая": 4,
+    "четвертая": 4,
+    "пять": 5,
+    "пяти": 5,
+    "пятью": 5,
+    "пятый": 5,
+    "пятая": 5,
+    "шесть": 6,
+    "шести": 6,
+    "шестью": 6,
+    "шестой": 6,
+    "шестая": 6,
+    "семь": 7,
+    "семи": 7,
+    "семью": 7,
+    "седьмой": 7,
+    "седьмая": 7,
+    "восемь": 8,
+    "восьми": 8,
+    "восемью": 8,
+    "восьмой": 8,
+    "восьмая": 8,
+    "девять": 9,
+    "девяти": 9,
+    "девятью": 9,
+    "девятый": 9,
+    "девятая": 9,
+    "десять": 10,
+    "десяти": 10,
+    "десятью": 10,
+    "десятый": 10,
+    "десятая": 10,
+    "одиннадцать": 11,
+    "одиннадцати": 11,
+    "одиннадцатью": 11,
+    "двенадцать": 12,
+    "двенадцати": 12,
+    "двенадцатью": 12,
+    "тринадцать": 13,
+    "тринадцати": 13,
+    "тринадцатью": 13,
+    "четырнадцать": 14,
+    "четырнадцати": 14,
+    "четырнадцатью": 14,
+    "пятнадцать": 15,
+    "пятнадцати": 15,
+    "пятнадцатью": 15,
+    "шестнадцать": 16,
+    "шестнадцати": 16,
+    "шестнадцатью": 16,
+    "семнадцать": 17,
+    "семнадцати": 17,
+    "семнадцатью": 17,
+    "восемнадцать": 18,
+    "восемнадцати": 18,
+    "восемнадцатью": 18,
+    "девятнадцать": 19,
+    "девятнадцати": 19,
+    "девятнадцатью": 19,
+    "двадцать": 20,
+    "двадцати": 20,
+    "двадцатью": 20,
+    "тридцать": 30,
+    "тридцати": 30,
+    "тридцатью": 30,
+    "сорок": 40,
+    "сорока": 40,
+    "пятьдесят": 50,
+    "пятидесяти": 50,
+    "пятьюдесятью": 50,
+    "шестьдесят": 60,
+    "шестидесяти": 60,
+    "шестьюдесятью": 60,
+    "семьдесят": 70,
+    "семидесяти": 70,
+    "семьюдесятью": 70,
+    "восемьдесят": 80,
+    "восьмидесяти": 80,
+    "восемьюдесятью": 80,
+    "девяносто": 90,
+    "девяноста": 90,
+    "сто": 100,
+    "ста": 100,
+    "двести": 200,
+    "двухсот": 200,
+    "триста": 300,
+    "трёхсот": 300,
+    "трехсот": 300,
+    "четыреста": 400,
+    "четырёхсот": 400,
+    "четырехсот": 400,
+    "пятьсот": 500,
+    "пятисот": 500,
+    "шестьсот": 600,
+    "шестисот": 600,
+    "семьсот": 700,
+    "семисот": 700,
+    "восемьсот": 800,
+    "восьмисот": 800,
+    "девятьсот": 900,
+    "девятисот": 900,
+}
+_VULGAR_FRACTION_VALUES = {
+    "¼": "0.25",
+    "½": "0.5",
+    "¾": "0.75",
+    "⅐": "0.142857",
+    "⅑": "0.111111",
+    "⅒": "0.1",
+    "⅓": "0.333333",
+    "⅔": "0.666667",
+    "⅕": "0.2",
+    "⅖": "0.4",
+    "⅗": "0.6",
+    "⅘": "0.8",
+    "⅙": "0.166667",
+    "⅚": "0.833333",
+    "⅛": "0.125",
+    "⅜": "0.375",
+    "⅝": "0.625",
+    "⅞": "0.875",
+}
+_NUMBER_SCALE_VALUES = {
+    "тысяча": 1_000,
+    "тысячи": 1_000,
+    "тысяч": 1_000,
+    "миллион": 1_000_000,
+    "миллиона": 1_000_000,
+    "миллионов": 1_000_000,
+    "миллиард": 1_000_000_000,
+    "миллиарда": 1_000_000_000,
+    "миллиардов": 1_000_000_000,
+}
+_NUMBER_WORDS = frozenset(_NUMBER_WORD_VALUES) | frozenset(_NUMBER_SCALE_VALUES)
+_NUMBER_WORD_PATTERN = "|".join(
+    sorted(map(re.escape, _NUMBER_WORDS), key=len, reverse=True)
+)
+_NUMBER_WORD_SEQUENCE_PATTERN = (
+    rf"(?:{_NUMBER_WORD_PATTERN})"
+    rf"(?:[ \u00a0\u202f]+(?:{_NUMBER_WORD_PATTERN}))*"
+)
+_DIGIT_PATTERN = (
+    r"(?:\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?:[.,]\d+)?"
+    r"|[¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]"
+)
+_CURRENCY_UNIT_PATTERN = (
+    r"руб\.?|рубл(?:ь|я|ей)|доллар(?:а|ов)?|евро|[$€₽£¥]"
+)
+_UNIT_PATTERN = (
+    r"%|процент(?:а|ов|ный|ная|ное|ные)?|"
+    r"тыс\.?|тысяч(?:а|и)?|млн\.?|миллион(?:а|ов)?|"
+    r"млрд\.?|миллиард(?:а|ов)?|"
+    r"мс|ms|с|сек\.?|секунд(?:а|ы)?|мин\.?|минут(?:а|ы)?|"
+    r"час(?:а|ов)?|день|дня|дней|недел(?:я|и|ь)|"
+    r"месяц(?:а|ев)?|год(?:а|ов)?|лет|"
+    r"мм|см|дм|м|км|ml|cm|dm|m|km|"
+    r"кг|килограмм(?:а|ов)?|тонн(?:а|ы)?|"
+    rf"{_CURRENCY_UNIT_PATTERN}"
+)
+_QUANTITY_RE = re.compile(
+    rf"""
+    (?<![\w])
+    (?P<sign_before><=|>=|[+\-−±–<>≤≥≈~≠=])?
+    \s*
+    (?P<currency_prefix>[$€₽£¥])?
+    \s*
+    (?P<sign_after><=|>=|[+\-−±–<>≤≥≈~≠=])?
+    \s*
+    (?P<number>
+        {_DIGIT_PATTERN}
+        |
+        (?:{_NUMBER_WORD_SEQUENCE_PATTERN})(?![A-Za-zА-Яа-яЁё])
+    )
+    (?:
+        \s*[–—-]\s*
+        (?P<range_number>
+            {_DIGIT_PATTERN}
+            |
+            (?:{_NUMBER_WORD_SEQUENCE_PATTERN})(?![A-Za-zА-Яа-яЁё])
+        )
+    )?
+    (?:\s*(?P<unit>{_UNIT_PATTERN}))?
+    (?:\s*(?P<currency_suffix>{_CURRENCY_UNIT_PATTERN}))?
+    (?![\w])
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_MONTH_FORMS = {
+    "январь": "01",
+    "января": "01",
+    "январе": "01",
+    "январю": "01",
+    "январём": "01",
+    "январем": "01",
+    "февраль": "02",
+    "февраля": "02",
+    "феврале": "02",
+    "февралю": "02",
+    "февралём": "02",
+    "февралем": "02",
+    "март": "03",
+    "марта": "03",
+    "марте": "03",
+    "марту": "03",
+    "мартом": "03",
+    "апрель": "04",
+    "апреля": "04",
+    "апреле": "04",
+    "апрелю": "04",
+    "апрелем": "04",
+    "май": "05",
+    "мая": "05",
+    "мае": "05",
+    "маю": "05",
+    "маем": "05",
+    "июнь": "06",
+    "июня": "06",
+    "июне": "06",
+    "июню": "06",
+    "июнем": "06",
+    "июль": "07",
+    "июля": "07",
+    "июле": "07",
+    "июлю": "07",
+    "июлем": "07",
+    "август": "08",
+    "августа": "08",
+    "августе": "08",
+    "августу": "08",
+    "августом": "08",
+    "сентябрь": "09",
+    "сентября": "09",
+    "сентябре": "09",
+    "сентябрю": "09",
+    "сентябрём": "09",
+    "сентябрем": "09",
+    "октябрь": "10",
+    "октября": "10",
+    "октябре": "10",
+    "октябрю": "10",
+    "октябрём": "10",
+    "октябрем": "10",
+    "ноябрь": "11",
+    "ноября": "11",
+    "ноябре": "11",
+    "ноябрю": "11",
+    "ноябрём": "11",
+    "ноябрем": "11",
+    "декабрь": "12",
+    "декабря": "12",
+    "декабре": "12",
+    "декабрю": "12",
+    "декабрём": "12",
+    "декабрем": "12",
+}
+_MONTH_PATTERN = "|".join(
+    sorted(map(re.escape, _MONTH_FORMS), key=len, reverse=True)
+)
+_TEMPORAL_PREFIX_PATTERN = (
+    r"(?:в\s+течение|за|на|в|во|с|со|до|по|через|после|перед)"
+)
+_MONTH_RE = re.compile(
+    rf"(?iu)(?<![\w])(?:(?P<prefix>{_TEMPORAL_PREFIX_PATTERN})\s+)?"
+    rf"(?P<month>{_MONTH_PATTERN})(?![\w])"
+)
+_QUARTER_RE = re.compile(
+    r"(?iu)(?<![\w])"
+    r"(?P<value>[IVX]{1,5}|\d+|перв\w*|втор\w*|трет\w*|четв[её]рт\w*)"
+    r"\s+(?P<unit>квартал\w*)(?![\w])"
+)
+_HALF_YEAR_RE = re.compile(
+    r"(?iu)(?<![\w])"
+    r"(?P<value>[IVX]{1,5}|\d+|перв\w*|втор\w*)"
+    r"\s+(?P<unit>полугоди\w*|полгода)(?![\w])"
+)
+_TEMPORAL_UNIT_RE = re.compile(
+    rf"(?iu)(?<![\w])(?:(?P<prefix>{_TEMPORAL_PREFIX_PATTERN})\s+)?"
+    r"(?:(?P<qualifier>прошл\w*|текущ\w*|следующ\w*|"
+    r"предыдущ\w*|последн\w*|ближайш\w*)\s+)?"
+    r"(?P<unit>секунд\w*|минут\w*|час\w*|сутк\w*|"
+    r"день|дня|дней|недел\w*|месяц\w*|"
+    r"квартал\w*|полугоди\w*|полгода|год|года|лет)(?![\w])"
+)
+_NUMERIC_DATE_RE = re.compile(
+    r"(?<![\w])(?P<day>0?[1-9]|[12]\d|3[01])[./-]"
+    r"(?P<month>0?[1-9]|1[0-2])[./-](?P<year>\d{2}|\d{4})(?![\w])"
+)
+_RELATIVE_DATE_RE = re.compile(
+    r"(?iu)(?<![\w])(?:сегодня|вчера|завтра|послезавтра|"
+    r"позавчера|сейчас)(?![\w])"
+)
+_FREQUENCY_RE = re.compile(
+    r"(?iu)(?<![\w])(?:ежечасно|ежедневно|еженедельно|"
+    r"ежемесячно|ежеквартально|ежегодно)(?![\w])"
+)
+_DIRECT_QUOTE_RE = re.compile(r"«[^»\n]+»|“[^”\n]+”|\"[^\"\n]+\"")
+_ALL_CAPS_ENTITY_RE = re.compile(
+    r"(?<![\w])(?:[A-ZА-ЯЁ][A-ZА-ЯЁ0-9&.-]{1,})(?![\w])"
+)
+_LATIN_TITLECASE_ENTITY_RE = re.compile(
+    r"(?<![\w])(?:[A-Z][A-Za-z0-9&.-]{2,})(?![\w])"
+)
+_CAMELCASE_ENTITY_RE = re.compile(
+    r"(?<![\w])(?:[A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9&.-]*"
+    r"[A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9&.-]*)(?![\w])"
+)
+_MULTIWORD_ENTITY_RE = re.compile(
+    r"(?<![\w])(?:[A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9&.-]+)"
+    r"(?:\s+(?:[A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9&.-]+))+(?![\w])"
+)
+_CODE_SPAN_RE = re.compile(r"`[^`\n]+`")
+_STRONG_CONTENT_MARKER_RE = re.compile(
+    r"(?iu)\b(?:"
+    r"гарант\w*|безошибоч\w*|без\s+сбоев|всегда|никогда|"
+    r"благодаря|прив[её]л\w*|обуслов\w*|обеспеч\w*|"
+    r"увелич\w*|сократ\w*|сниз\w*|вырос\w*|рост\w*|"
+    r"лучш\w*|единственн\w*|безопас\w*|над[её]ж\w*|"
+    r"круглосуточ\w*|доказ\w*|исключ\w*|ошиб\w*|"
+    r"прибыл\w*|выруч\w*|доход\w*|эконом\w*|"
+    r"эффектив\w*|лидер\w*|безотказ\w*"
+    r")\b"
+)
+_ALLOWED_SAFETY_CLASSES = frozenset(
+    {
+        "TYPOGRAPHY_ONLY",
+        "LANGUAGE_UNAMBIGUOUS",
+        "ADD_EXISTING_ATTRIBUTION",
+        "WEAKEN_TO_SUPPORTED",
+        "REMOVE_UNSUPPORTED_PART",
+        "REMOVE_UNSUPPORTED_CLAIM",
+    }
+)
+_ALLOWED_ELIGIBILITY = frozenset(
+    {"SAFE", "NEEDS_DATA", "NEEDS_DECISION", "UNSAFE"}
+)
+_ALLOWED_FIX_STATUSES = frozenset(
+    {
+        "PROPOSED",
+        "PREVIEWED",
+        "APPROVED",
+        "APPLIED",
+        "SKIPPED",
+        "REJECTED",
+        "STALE",
+        "CONFLICT",
+    }
+)
+_EXPECTED_PRECONDITION_IDS = {
+    "PROPOSED->PREVIEWED": ["PREVIEW-01", "PREVIEW-02"],
+    "PREVIEWED->APPROVED": ["APPROVE-01", "APPROVE-02"],
+    "PREVIEWED->REJECTED": ["REJECT-01"],
+    "APPROVED->APPLIED": [
+        f"APPLY-{number:02d}" for number in range(1, 11)
+    ],
+    "APPROVED->STALE": ["STALE-01", "STALE-02"],
+    "APPROVED->CONFLICT": ["CONFLICT-01", "CONFLICT-02"],
+    "APPROVED->SKIPPED": ["SKIP-01"],
+}
+
+
+class ValidationError(ValueError):
+    """Raised when an artifact or safe-fix record violates the contract."""
+
+
+class InvalidTransitionError(ValidationError):
+    """Raised when a state transition is not allowed."""
+
+
+class UnknownFixError(ValidationError):
+    """Raised when a requested fix ID does not exist."""
+
+
+class UnknownFindingError(ValidationError):
+    """Raised when a fix references an unknown finding."""
+
+
+class SourceFormatError(ValidationError):
+    """Raised when source text does not use the required exact format."""
+
+
+class StaleFixError(ValidationError):
+    """Raised when a fix no longer resolves against its source version."""
+
+
+class FixConflictError(ValidationError):
+    """Raised when a locator or a batch of fixes is ambiguous."""
+
+
+class ProtectedFragmentError(ValidationError):
+    """Raised when a fix would alter a protected source span."""
+
+
+class UnsafeContentChangeError(ValidationError):
+    """Raised when a supposedly safe fix introduces unsupported content."""
+
+
+@dataclass(frozen=True)
+class SourceMaterial:
+    """Canonical extracted text plus an explicit input-basis declaration."""
+
+    text: str
+    input_type: str
+    extraction_basis: str
+    excluded_regions: tuple[str, ...] = ()
+
+    @classmethod
+    def from_text(cls, text: str) -> "SourceMaterial":
+        return cls(
+            text=text,
+            input_type="TEXT",
+            extraction_basis="USER_TEXT",
+        )
+
+    @classmethod
+    def from_docx_text(cls, text: str) -> "SourceMaterial":
+        return cls(
+            text=text,
+            input_type="DOCX",
+            extraction_basis="EXTRACTED_TEXT",
+        )
+
+    @classmethod
+    def from_url_author_text(cls, text: str) -> "SourceMaterial":
+        return cls(
+            text=text,
+            input_type="URL",
+            extraction_basis="EXTRACTED_AUTHOR_TEXT",
+            excluded_regions=(
+                "NAVIGATION",
+                "FOOTER",
+                "RECOMMENDATIONS",
+                "GLOBAL_PROMO_BLOCKS",
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class SafeFixStateMachine:
+    """Validated state-machine contract loaded from JSON."""
+
+    schema_version: str
+    initial_status: str
+    terminal_statuses: frozenset[str]
+    transitions: Mapping[str, frozenset[str]]
+
+    def transition(self, current_status: str, target_status: str) -> str:
+        """Return the target status when the transition is allowed."""
+        if current_status in self.terminal_statuses:
+            raise InvalidTransitionError(
+                f"{current_status} is terminal and cannot transition"
+            )
+
+        allowed = self.transitions.get(current_status, frozenset())
+        if target_status not in allowed:
+            raise InvalidTransitionError(
+                f"Transition {current_status} -> {target_status} is not allowed"
+            )
+        return target_status
+
+
+@dataclass(frozen=True)
+class ParagraphLocator:
+    """A 1-based paragraph locator with an exact substring occurrence."""
+
+    paragraph: int
+    exact: str
+    occurrence: int | None
+
+    @classmethod
+    def from_value(
+        cls,
+        value: object,
+        before: str,
+    ) -> "ParagraphLocator":
+        if isinstance(value, str):
+            match = _STRING_LOCATOR_RE.fullmatch(value)
+            if match is None:
+                raise ValidationError(
+                    "string locator must match paragraph-<positive integer>"
+                )
+            return cls(
+                paragraph=int(match.group(1)),
+                exact=before,
+                occurrence=None,
+            )
+
+        if not isinstance(value, Mapping):
+            raise ValidationError("fix.locator must be a string or object")
+        return cls.from_mapping(value)
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, object]) -> "ParagraphLocator":
+        paragraph = data.get("paragraph")
+        exact = data.get("exact")
+        occurrence = data.get("occurrence")
+
+        if isinstance(paragraph, bool) or not isinstance(paragraph, int):
+            raise ValidationError("locator.paragraph must be an integer")
+        if paragraph < 1:
+            raise ValidationError("locator.paragraph must be 1-based")
+        if not isinstance(exact, str) or not exact:
+            raise ValidationError("locator.exact must be a non-empty string")
+        if "\r" in exact:
+            raise ValidationError("locator.exact must use LF line endings")
+        if occurrence is not None:
+            if isinstance(occurrence, bool) or not isinstance(occurrence, int):
+                raise ValidationError("locator.occurrence must be an integer")
+            if occurrence < 1:
+                raise ValidationError("locator.occurrence must be 1-based")
+
+        return cls(paragraph=paragraph, exact=exact, occurrence=occurrence)
+
+
+@dataclass(frozen=True)
+class ProtectedSpan:
+    """A half-open source range that safe fixes must not alter."""
+
+    start: int
+    end: int
+    kind: str
+
+
+@dataclass(frozen=True)
+class QuantityAtom:
+    """A normalized quantitative expression with source-relative bounds."""
+
+    start: int
+    end: int
+    normalized: str
+
+
+@dataclass(frozen=True)
+class TemporalAtom:
+    """A normalized date or period expression with source-relative bounds."""
+
+    start: int
+    end: int
+    normalized: str
+
+
+@dataclass(frozen=True)
+class SafeFix:
+    """A validated safe-fix card."""
+
+    id: str
+    finding_id: str
+    source_version: str
+    locator: ParagraphLocator
+    before: str
+    after: str
+    safety_class: str
+    eligibility: str
+    status: str
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, object]) -> "SafeFix":
+        values = {
+            key: _require_string(data, key)
+            for key in (
+                "id",
+                "finding_id",
+                "source_version",
+                "before",
+                "after",
+                "safety_class",
+                "eligibility",
+                "status",
+            )
+        }
+        locator = ParagraphLocator.from_value(data.get("locator"), values["before"])
+
+        if not _SOURCE_VERSION_RE.fullmatch(values["source_version"]):
+            raise ValidationError(
+                "source_version must be sha256 followed by 64 lowercase hex digits"
+            )
+        if not _FIX_ID_RE.fullmatch(values["id"]):
+            raise ValidationError("fix.id must match FIX-<positive integer>")
+        if not _FINDING_ID_RE.fullmatch(values["finding_id"]):
+            raise ValidationError(
+                "fix.finding_id must match F-<positive integer>"
+            )
+        if not values["before"]:
+            raise ValidationError("fix.before must be non-empty")
+        if values["before"] == values["after"]:
+            raise ValidationError("fix.after must change the source fragment")
+        if "\r" in values["before"] or "\r" in values["after"]:
+            raise ValidationError("fix text must use LF line endings")
+        if values["before"] != locator.exact:
+            raise ValidationError("fix.before must equal locator.exact")
+        if values["safety_class"] not in _ALLOWED_SAFETY_CLASSES:
+            raise ValidationError(
+                f"unknown safety_class: {values['safety_class']}"
+            )
+        if values["eligibility"] not in _ALLOWED_ELIGIBILITY:
+            raise ValidationError(
+                f"unknown eligibility: {values['eligibility']}"
+            )
+        if values["status"] not in _ALLOWED_FIX_STATUSES:
+            raise ValidationError(f"unknown fix status: {values['status']}")
+
+        return cls(locator=locator, **values)
+
+
+@dataclass(frozen=True)
+class ResolvedClaimSpan:
+    """A claim boundary taken from the linked finding and resolved at preview."""
+
+    scope: str
+    start: int
+    end: int
+    text_digest: str
+
+
+@dataclass(frozen=True)
+class ResolvedFix:
+    """Tamper-evident receipt for a previewed or approved resolved fix."""
+
+    fix: SafeFix
+    start: int
+    end: int
+    payload_digest: str = ""
+    protected_manifest_digest: str = ""
+    claim_span: ResolvedClaimSpan | None = None
+    source_contract_digest: str = ""
+
+
+@dataclass(frozen=True)
+class FixOutcome:
+    """The terminal result for one attempted fix."""
+
+    fix: SafeFix
+    start: int | None
+    end: int | None
+    message: str
+
+
+@dataclass(frozen=True)
+class ApplyResult:
+    """Updated source text and per-fix terminal outcomes."""
+
+    text: str
+    source_version: str
+    outcomes: tuple[FixOutcome, ...]
+
+
+def load_state_machine(
+    path: str | Path = DEFAULT_STATE_MACHINE_PATH,
+) -> SafeFixStateMachine:
+    """Load and strictly validate the v1.1 state-machine JSON."""
+    machine_path = Path(path)
+    try:
+        with machine_path.open("r", encoding="utf-8", newline="") as handle:
+            raw = handle.read()
+    except OSError as exc:
+        raise ValidationError(f"Cannot read state machine: {machine_path}") from exc
+
+    if "\r" in raw:
+        raise ValidationError("State-machine JSON must use LF line endings")
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValidationError(f"Invalid state-machine JSON: {exc}") from exc
+    if not isinstance(data, Mapping):
+        raise ValidationError("State-machine JSON root must be an object")
+
+    schema_version = _require_string(data, "schema_version")
+    initial_status = _require_string(data, "initial_status")
+    terminal_statuses = _string_set(data.get("terminal_statuses"), "terminal_statuses")
+    transitions = _parse_transitions(data.get("transitions"))
+
+    if schema_version != "1.1":
+        raise ValidationError("State-machine schema_version must be 1.1")
+    if initial_status != "PROPOSED":
+        raise ValidationError("State-machine initial_status must be PROPOSED")
+    if terminal_statuses != _EXPECTED_TERMINAL_STATUSES:
+        raise ValidationError(
+            "terminal_statuses must contain APPLIED, REJECTED, STALE, "
+            "CONFLICT and SKIPPED"
+        )
+
+    non_empty_transitions = {
+        source: targets for source, targets in transitions.items() if targets
+    }
+    if non_empty_transitions != _EXPECTED_TRANSITIONS:
+        raise ValidationError("State-machine transitions do not match v1.1")
+    for terminal_status in terminal_statuses:
+        if transitions.get(terminal_status):
+            raise ValidationError(
+                f"Terminal status {terminal_status} cannot have outgoing transitions"
+            )
+
+    source_fingerprint = data.get("source_fingerprint")
+    if not isinstance(source_fingerprint, Mapping):
+        raise ValidationError("source_fingerprint must be an object")
+    for key, expected in _EXPECTED_SOURCE_FINGERPRINT.items():
+        if source_fingerprint.get(key) != expected:
+            raise ValidationError(
+                f"source_fingerprint.{key} must be {expected!r}"
+            )
+    input_basis = source_fingerprint.get("input_basis")
+    expected_input_basis = {
+        "TEXT": ("USER_TEXT", []),
+        "DOCX": ("EXTRACTED_TEXT", []),
+        "URL": (
+            "EXTRACTED_AUTHOR_TEXT",
+            [
+                "NAVIGATION",
+                "FOOTER",
+                "RECOMMENDATIONS",
+                "GLOBAL_PROMO_BLOCKS",
+            ],
+        ),
+    }
+    if not isinstance(input_basis, Mapping):
+        raise ValidationError("source_fingerprint.input_basis must be an object")
+    for input_type, (content, excluded_regions) in expected_input_basis.items():
+        basis = input_basis.get(input_type)
+        if (
+            not isinstance(basis, Mapping)
+            or basis.get("content") != content
+            or basis.get("excluded_regions") != excluded_regions
+        ):
+            raise ValidationError(
+                f"{input_type} fingerprint input basis is incompatible"
+            )
+
+    locator_contract = data.get("locator_contract")
+    if not isinstance(locator_contract, Mapping):
+        raise ValidationError("locator_contract must be an object")
+    if locator_contract.get("type") != "PARAGRAPH":
+        raise ValidationError("locator_contract.type must be PARAGRAPH")
+    if locator_contract.get("index_base") != 1:
+        raise ValidationError("locator_contract.index_base must be 1")
+    if locator_contract.get("pattern") != r"^paragraph-[1-9][0-9]*$":
+        raise ValidationError("locator_contract.pattern is incompatible")
+    supported_forms = locator_contract.get("supported_forms")
+    object_form = (
+        supported_forms.get("object")
+        if isinstance(supported_forms, Mapping)
+        else None
+    )
+    if (
+        not isinstance(object_form, Mapping)
+        or object_form.get("required_fields") != ["paragraph", "exact"]
+        or object_form.get("optional_fields") != ["occurrence"]
+        or object_form.get("paragraph_index_base") != 1
+        or object_form.get("occurrence_index_base") != 1
+        or object_form.get("matching") != "EXACT"
+    ):
+        raise ValidationError("object locator contract is incompatible")
+    if (
+        locator_contract.get("zero_matches_result") != "STALE"
+        or locator_contract.get("multiple_matches_without_occurrence_result")
+        != "CONFLICT"
+        or locator_contract.get("explicit_occurrence_result")
+        != "SELECT_DECLARED_EXACT_MATCH"
+    ):
+        raise ValidationError("locator result policy is incompatible")
+    protected_policy = data.get("protected_span_policy")
+    if (
+        not isinstance(protected_policy, Mapping)
+        or protected_policy.get("caller_annotation_required") is not True
+        or protected_policy.get("automatic_kinds")
+        != [
+            "URL",
+            "DIRECT_QUOTE",
+            "POTENTIAL_ENTITY",
+            "CODE_OR_IDENTIFIER",
+        ]
+        or protected_policy.get("normalized_kinds")
+        != {"CONFIRMED_QUANTITY": "PRESERVE_NORMALIZED_VALUE"}
+        or protected_policy.get("coordinate_space") != "CANONICAL_LF_TEXT"
+    ):
+        raise ValidationError("protected_span_policy is incompatible")
+    overlap_policy = protected_policy.get("overlap_policy")
+    if (
+        not isinstance(overlap_policy, Mapping)
+        or overlap_policy.get("partial_overlap") != "REJECT"
+        or overlap_policy.get("fully_contained")
+        != "PRESERVE_EXACT_TEXT_ORDER"
+        or overlap_policy.get("manifest_locked_after_preview") is not True
+    ):
+        raise ValidationError("protected overlap policy is incompatible")
+
+    receipt_policy = data.get("preview_receipt_policy")
+    if (
+        not isinstance(receipt_policy, Mapping)
+        or receipt_policy.get("hash_algorithm") != "SHA-256"
+        or receipt_policy.get("approval_input") != "PREVIEW_RECEIPT_ONLY"
+        or receipt_policy.get("approval_confirmation")
+        != "EXPLICIT_FIX_ID_LIST"
+        or receipt_policy.get("application_input")
+        != "APPROVED_PREVIEW_RECEIPT_ONLY"
+        or receipt_policy.get("protected_manifest_reuse")
+        != "EXACT_DIGEST_MATCH"
+    ):
+        raise ValidationError("preview receipt policy is incompatible")
+
+    claim_span_contract = data.get("finding_claim_span_contract")
+    if (
+        not isinstance(claim_span_contract, Mapping)
+        or claim_span_contract.get("required_for_removed_quantity") is not True
+        or claim_span_contract.get("required_for_removed_date_or_period")
+        is not True
+        or claim_span_contract.get("field") != "finding.claim_span"
+        or claim_span_contract.get("support_field")
+        != "finding.claim_support"
+        or claim_span_contract.get("scopes") != ["CLAIM", "SUBCLAIM"]
+    ):
+        raise ValidationError("finding claim-span contract is incompatible")
+    complete_claim = claim_span_contract.get("complete_claim")
+    subclaim = claim_span_contract.get("subclaim")
+    if (
+        not isinstance(complete_claim, Mapping)
+        or complete_claim.get("allowed_support")
+        != ["NOT_SUPPORTED_IN_PACKAGE"]
+        or not isinstance(subclaim, Mapping)
+        or subclaim.get("allowed_support")
+        != [
+            "PARTIALLY_SUPPORTED_IN_PACKAGE",
+            "NOT_SUPPORTED_IN_PACKAGE",
+        ]
+    ):
+        raise ValidationError("finding support contract is incompatible")
+
+    content_guard = data.get("content_guard")
+    if (
+        not isinstance(content_guard, Mapping)
+        or content_guard.get("quantity_equivalence")
+        != "NORMALIZED_VALUE_AND_UNIT"
+        or content_guard.get("date_period_equivalence")
+        != "NORMALIZED_VALUE"
+        or content_guard.get("paragraph_boundary_policy")
+        != "PRESERVE_NEWLINE_RUN_STRUCTURE"
+        or content_guard.get("language_unambiguous_policy")
+        != "NO_LEXICAL_ADDITION_AND_MAX_EDIT_DISTANCE_2"
+        or content_guard.get("unknown_semantic_change")
+        != "REQUIRE_EXPLICIT_PREVIEW_AND_DECLARED_SUPPORT"
+    ):
+        raise ValidationError("content_guard is incompatible")
+
+    preconditions = data.get("preconditions")
+    if not isinstance(preconditions, Mapping):
+        raise ValidationError("preconditions must be an object")
+    for transition, expected_ids in _EXPECTED_PRECONDITION_IDS.items():
+        items = preconditions.get(transition)
+        if not isinstance(items, list) or [
+            item.get("id") if isinstance(item, Mapping) else None
+            for item in items
+        ] != expected_ids:
+            raise ValidationError(
+                f"preconditions for {transition} are incompatible"
+            )
+
+    fix_card = data.get("fix_card_contract")
+    if not isinstance(fix_card, Mapping):
+        raise ValidationError("fix_card_contract must be an object")
+    field_rules = fix_card.get("field_rules")
+    if not isinstance(field_rules, Mapping):
+        raise ValidationError("fix_card_contract.field_rules must be an object")
+    id_rule = field_rules.get("id")
+    finding_id_rule = field_rules.get("finding_id")
+    if (
+        not isinstance(id_rule, Mapping)
+        or id_rule.get("pattern") != _FIX_ID_RE.pattern
+    ):
+        raise ValidationError("fix ID pattern is incompatible")
+    if (
+        not isinstance(finding_id_rule, Mapping)
+        or finding_id_rule.get("pattern") != _FINDING_ID_RE.pattern
+    ):
+        raise ValidationError("finding ID pattern is incompatible")
+
+    return SafeFixStateMachine(
+        schema_version=schema_version,
+        initial_status=initial_status,
+        terminal_statuses=terminal_statuses,
+        transitions=transitions,
+    )
+
+
+def calculate_source_version(source: SourceMaterial) -> str:
+    """Return SHA-256 after converting only CRLF and CR line endings to LF."""
+    source_material = _validate_source_material(source)
+    canonical_text = _canonicalize_source_text(source_material.text)
+    try:
+        encoded = canonical_text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SourceFormatError("Source text is not valid UTF-8") from exc
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def parse_fixes(records: Iterable[Mapping[str, object]]) -> tuple[SafeFix, ...]:
+    """Parse safe-fix records and reject duplicate IDs."""
+    fixes = tuple(SafeFix.from_mapping(record) for record in records)
+    _index_fixes(fixes)
+    return fixes
+
+
+def transition_fix(
+    fix: SafeFix,
+    target_status: str,
+    state_machine: SafeFixStateMachine,
+) -> SafeFix:
+    """Return a copy of a fix after one allowed state transition."""
+    return replace(
+        fix,
+        status=state_machine.transition(fix.status, target_status),
+    )
+
+
+def preview_fixes(
+    source: SourceMaterial,
+    fixes: Sequence[SafeFix],
+    findings: Mapping[str, object],
+    state_machine: SafeFixStateMachine,
+    requested_fix_ids: Sequence[str] | None = None,
+    *,
+    protected_spans: Sequence[ProtectedSpan] | None = None,
+) -> tuple[ResolvedFix, ...]:
+    """Resolve fixes and return tamper-evident PREVIEWED receipts."""
+    source_material = _validate_source_material(source)
+    source_text = source_material.text
+    _require_explicit_protected_spans(source_text, protected_spans)
+    canonical_text = _canonicalize_source_text(source_text)
+    selected = _select_fixes(fixes, requested_fix_ids)
+    resolved: list[ResolvedFix] = []
+    canonical_material = replace(source_material, text=canonical_text)
+    current_version = calculate_source_version(canonical_material)
+    source_contract_digest = _source_contract_digest(canonical_material)
+    protected = _validate_protected_spans(
+        canonical_text,
+        protected_spans,
+    )
+    manifest_digest = _protected_manifest_digest(protected)
+
+    for fix in selected:
+        state_machine.transition(fix.status, "PREVIEWED")
+        if fix.eligibility != "SAFE":
+            raise ValidationError(f"{fix.id} is not eligible for safe application")
+        if _finding_resolution(fix.finding_id, findings) != "OPEN":
+            raise ValidationError(f"{fix.finding_id} is not open")
+        if fix.source_version != current_version:
+            raise StaleFixError(f"{fix.id} source_version does not match")
+        resolved_fix = _resolve_fix(canonical_text, fix)
+        protected_kind = _invalid_protected_change(
+            canonical_text,
+            resolved_fix,
+            protected,
+        )
+        if protected_kind is not None:
+            raise ProtectedFragmentError(
+                f"{fix.id} would alter protected {protected_kind}"
+            )
+        resolved_claim = _validate_content_change(
+            canonical_text,
+            resolved_fix,
+            findings[fix.finding_id],
+        )
+        previewed_fix = transition_fix(fix, "PREVIEWED", state_machine)
+        receipt = replace(
+            resolved_fix,
+            fix=previewed_fix,
+            protected_manifest_digest=manifest_digest,
+            claim_span=resolved_claim,
+            source_contract_digest=source_contract_digest,
+        )
+        resolved.append(
+            replace(
+                receipt,
+                payload_digest=_receipt_payload_digest(receipt),
+            )
+        )
+
+    conflicts = _overlapping_fix_ids(resolved)
+    if conflicts:
+        joined = ", ".join(sorted(conflicts))
+        raise FixConflictError(f"Overlapping fixes: {joined}")
+
+    return tuple(resolved)
+
+
+def approve_fixes(
+    previews: Sequence[ResolvedFix],
+    state_machine: SafeFixStateMachine,
+    confirmed_fix_ids: Sequence[str] | None = None,
+) -> tuple[ResolvedFix, ...]:
+    """Approve immutable previews explicitly confirmed by their FIX IDs."""
+    if confirmed_fix_ids is None:
+        raise ValidationError(
+            "approve_fixes requires explicit user-confirmed FIX IDs"
+        )
+    if not confirmed_fix_ids:
+        raise ValidationError("confirmed_fix_ids must not be empty")
+    if len(confirmed_fix_ids) != len(set(confirmed_fix_ids)):
+        raise ValidationError("confirmed_fix_ids must not contain duplicates")
+
+    selected = _select_receipts(previews, confirmed_fix_ids)
+    approved: list[ResolvedFix] = []
+    for preview in selected:
+        if not isinstance(preview, ResolvedFix):
+            raise ValidationError("approve_fixes requires preview receipts")
+        if preview.fix.status != "PREVIEWED":
+            raise InvalidTransitionError(
+                f"{preview.fix.id} must be PREVIEWED before approval"
+            )
+        _validate_receipt_integrity(preview)
+        approval = replace(
+            preview,
+            fix=transition_fix(preview.fix, "APPROVED", state_machine),
+            payload_digest="",
+        )
+        approved.append(
+            replace(
+                approval,
+                payload_digest=_receipt_payload_digest(approval),
+            )
+        )
+    return tuple(approved)
+
+
+def apply_fixes(
+    source: SourceMaterial,
+    approvals: Sequence[ResolvedFix],
+    findings: Mapping[str, object],
+    state_machine: SafeFixStateMachine,
+    requested_fix_ids: Sequence[str] | None = None,
+    *,
+    protected_spans: Sequence[ProtectedSpan] | None = None,
+) -> ApplyResult:
+    """Apply approved preview receipts in reverse source order."""
+    source_material = _validate_source_material(source)
+    source_text = source_material.text
+    _require_explicit_protected_spans(source_text, protected_spans)
+    canonical_text = _canonicalize_source_text(source_text)
+    canonical_material = replace(source_material, text=canonical_text)
+    selected = _select_receipts(approvals, requested_fix_ids)
+    current_version = calculate_source_version(canonical_material)
+    current_contract_digest = _source_contract_digest(canonical_material)
+
+    for receipt in selected:
+        if not isinstance(receipt, ResolvedFix):
+            raise ValidationError("apply_fixes requires approved preview receipts")
+        _validate_receipt_integrity(receipt)
+        if receipt.source_contract_digest != current_contract_digest:
+            raise SourceFormatError(
+                f"{receipt.fix.id} source input basis changed after preview"
+            )
+        fix = receipt.fix
+        if fix.finding_id not in findings:
+            raise UnknownFindingError(
+                f"{fix.id} references unknown finding {fix.finding_id}"
+            )
+        if fix.status != "APPROVED":
+            state_machine.transition(fix.status, "APPLIED")
+            raise InvalidTransitionError(
+                f"{fix.id} must be APPROVED before application"
+            )
+
+    current_receipts = [
+        receipt
+        for receipt in selected
+        if receipt.fix.source_version == current_version
+    ]
+    if current_receipts:
+        protected = _validate_protected_spans(
+            canonical_text,
+            protected_spans,
+        )
+        manifest_digest = _protected_manifest_digest(protected)
+        for receipt in current_receipts:
+            if receipt.protected_manifest_digest != manifest_digest:
+                raise ProtectedFragmentError(
+                    f"{receipt.fix.id} protected manifest changed after preview"
+                )
+    else:
+        protected = ()
+
+    terminal: dict[str, tuple[str, str]] = {}
+    resolved: list[ResolvedFix] = []
+
+    for receipt in selected:
+        fix = receipt.fix
+        if fix.eligibility != "SAFE":
+            terminal[fix.id] = ("SKIPPED", "Fix is not eligible for safe application")
+            continue
+        if _finding_resolution(fix.finding_id, findings) != "OPEN":
+            terminal[fix.id] = ("SKIPPED", "Referenced finding is not open")
+            continue
+        if fix.source_version != current_version:
+            terminal[fix.id] = ("STALE", "Source version has changed")
+            continue
+
+        try:
+            resolved_fix = _resolve_fix(canonical_text, fix)
+            if (
+                resolved_fix.start != receipt.start
+                or resolved_fix.end != receipt.end
+            ):
+                terminal[fix.id] = (
+                    "STALE",
+                    "Resolved span differs from the preview receipt",
+                )
+                continue
+            protected_kind = _invalid_protected_change(
+                canonical_text,
+                resolved_fix,
+                protected,
+            )
+            if protected_kind is not None:
+                terminal[fix.id] = (
+                    "SKIPPED",
+                    f"Fix would alter protected {protected_kind}",
+                )
+                continue
+            resolved_claim = _validate_content_change(
+                canonical_text,
+                resolved_fix,
+                findings[fix.finding_id],
+            )
+            if resolved_claim != receipt.claim_span:
+                terminal[fix.id] = (
+                    "STALE",
+                    "Linked claim span differs from the preview receipt",
+                )
+                continue
+            resolved.append(
+                replace(
+                    resolved_fix,
+                    payload_digest=receipt.payload_digest,
+                    protected_manifest_digest=receipt.protected_manifest_digest,
+                    claim_span=receipt.claim_span,
+                )
+            )
+        except StaleFixError as exc:
+            terminal[fix.id] = ("STALE", str(exc))
+        except FixConflictError as exc:
+            terminal[fix.id] = ("CONFLICT", str(exc))
+        except UnsafeContentChangeError as exc:
+            terminal[fix.id] = ("SKIPPED", str(exc))
+
+    conflicts = _overlapping_fix_ids(resolved)
+    if conflicts:
+        for fix_id in conflicts:
+            terminal[fix_id] = ("CONFLICT", "Fix overlaps another selected fix")
+
+    applicable = [item for item in resolved if item.fix.id not in terminal]
+    updated_text = canonical_text
+    for item in sorted(applicable, key=lambda candidate: candidate.start, reverse=True):
+        updated_text = (
+            updated_text[: item.start]
+            + item.fix.after
+            + updated_text[item.end :]
+        )
+        terminal[item.fix.id] = ("APPLIED", "Fix applied")
+
+    spans = {item.fix.id: (item.start, item.end) for item in resolved}
+    outcomes: list[FixOutcome] = []
+    for receipt in selected:
+        fix = receipt.fix
+        target_status, message = terminal[fix.id]
+        start, end = spans.get(fix.id, (None, None))
+        outcomes.append(
+            FixOutcome(
+                fix=transition_fix(fix, target_status, state_machine),
+                start=start,
+                end=end,
+                message=message,
+            )
+        )
+
+    return ApplyResult(
+        text=updated_text,
+        source_version=calculate_source_version(
+            replace(source_material, text=updated_text)
+        ),
+        outcomes=tuple(outcomes),
+    )
+
+
+def _require_string(data: Mapping[str, object], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str):
+        raise ValidationError(f"{key} must be a string")
+    return value
+
+
+def _string_set(value: object, name: str) -> frozenset[str]:
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValidationError(f"{name} must be an array of strings")
+    if len(value) != len(set(value)):
+        raise ValidationError(f"{name} must not contain duplicates")
+    return frozenset(value)
+
+
+def _parse_transitions(value: object) -> dict[str, frozenset[str]]:
+    if not isinstance(value, Mapping):
+        raise ValidationError("transitions must be an object")
+
+    transitions: dict[str, frozenset[str]] = {}
+    for source, targets in value.items():
+        if not isinstance(source, str):
+            raise ValidationError("transition source must be a string")
+        transitions[source] = _string_set(targets, f"transitions.{source}")
+    return transitions
+
+
+def _canonicalize_source_text(source_text: str) -> str:
+    if not isinstance(source_text, str):
+        raise SourceFormatError("Source text must be a string")
+    return source_text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _validate_source_material(source: object) -> SourceMaterial:
+    if not isinstance(source, SourceMaterial):
+        raise SourceFormatError("source must be an explicit SourceMaterial")
+    if not isinstance(source.text, str):
+        raise SourceFormatError("SourceMaterial.text must be a string")
+    expected: dict[str, tuple[str, tuple[str, ...]]] = {
+        "TEXT": ("USER_TEXT", ()),
+        "DOCX": ("EXTRACTED_TEXT", ()),
+        "URL": (
+            "EXTRACTED_AUTHOR_TEXT",
+            (
+                "NAVIGATION",
+                "FOOTER",
+                "RECOMMENDATIONS",
+                "GLOBAL_PROMO_BLOCKS",
+            ),
+        ),
+    }
+    try:
+        extraction_basis, excluded_regions = expected[source.input_type]
+    except KeyError as exc:
+        raise SourceFormatError(
+            f"Unsupported input type: {source.input_type!r}"
+        ) from exc
+    if source.extraction_basis != extraction_basis:
+        raise SourceFormatError(
+            f"{source.input_type} requires extraction basis "
+            f"{extraction_basis}"
+        )
+    if source.excluded_regions != excluded_regions:
+        raise SourceFormatError(
+            f"{source.input_type} excluded regions do not match the contract"
+        )
+    return source
+
+
+def _source_contract_digest(source: SourceMaterial) -> str:
+    payload = {
+        "input_type": source.input_type,
+        "extraction_basis": source.extraction_basis,
+        "excluded_regions": source.excluded_regions,
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def _paragraph_spans(source_text: str) -> tuple[tuple[int, int], ...]:
+    spans: list[tuple[int, int]] = []
+    paragraph_start: int | None = None
+    offset = 0
+
+    for line in source_text.splitlines(keepends=True):
+        content = line[:-1] if line.endswith("\n") else line
+        if content == "":
+            if paragraph_start is not None:
+                paragraph_end = offset
+                if source_text[paragraph_end - 1 : paragraph_end] == "\n":
+                    paragraph_end -= 1
+                spans.append((paragraph_start, paragraph_end))
+                paragraph_start = None
+        elif paragraph_start is None:
+            paragraph_start = offset
+        offset += len(line)
+
+    if paragraph_start is not None:
+        paragraph_end = len(source_text)
+        if source_text[paragraph_end - 1 : paragraph_end] == "\n":
+            paragraph_end -= 1
+        spans.append((paragraph_start, paragraph_end))
+
+    return tuple(spans)
+
+
+def _resolve_fix(source_text: str, fix: SafeFix) -> ResolvedFix:
+    start, end = _resolve_locator_span(
+        source_text,
+        fix.locator,
+        fix.id,
+    )
+    if source_text[start:end] != fix.before:
+        raise StaleFixError(f"{fix.id} source fragment has changed")
+    return ResolvedFix(fix=fix, start=start, end=end)
+
+
+def _resolve_locator_span(
+    source_text: str,
+    locator: ParagraphLocator,
+    label: str,
+) -> tuple[int, int]:
+    paragraphs = _paragraph_spans(source_text)
+    if locator.paragraph > len(paragraphs):
+        raise StaleFixError(
+            f"{label} paragraph {locator.paragraph} does not exist"
+        )
+
+    paragraph_start, paragraph_end = paragraphs[locator.paragraph - 1]
+    paragraph_text = source_text[paragraph_start:paragraph_end]
+    matches = _find_all(paragraph_text, locator.exact)
+    if not matches:
+        raise StaleFixError(f"{label} exact source fragment was not found")
+
+    occurrence = locator.occurrence
+    if occurrence is None:
+        if len(matches) != 1:
+            raise FixConflictError(
+                f"{label} locator is ambiguous: {len(matches)} matches"
+            )
+        relative_start = matches[0]
+    else:
+        if occurrence > len(matches):
+            raise StaleFixError(
+                f"{label} occurrence {occurrence} does not exist"
+            )
+        relative_start = matches[occurrence - 1]
+
+    start = paragraph_start + relative_start
+    end = start + len(locator.exact)
+    return start, end
+
+
+def _find_all(text: str, exact: str) -> tuple[int, ...]:
+    matches: list[int] = []
+    start = 0
+    while True:
+        index = text.find(exact, start)
+        if index < 0:
+            return tuple(matches)
+        matches.append(index)
+        start = index + 1
+
+
+def _index_fixes(fixes: Sequence[SafeFix]) -> dict[str, SafeFix]:
+    indexed: dict[str, SafeFix] = {}
+    for fix in fixes:
+        if fix.id in indexed:
+            raise ValidationError(f"Duplicate fix ID: {fix.id}")
+        indexed[fix.id] = fix
+    return indexed
+
+
+def _select_fixes(
+    fixes: Sequence[SafeFix],
+    requested_fix_ids: Sequence[str] | None,
+) -> tuple[SafeFix, ...]:
+    indexed = _index_fixes(fixes)
+    if requested_fix_ids is None:
+        return tuple(fixes)
+    if len(requested_fix_ids) != len(set(requested_fix_ids)):
+        raise ValidationError("Requested fix IDs must not contain duplicates")
+
+    selected: list[SafeFix] = []
+    for fix_id in requested_fix_ids:
+        try:
+            selected.append(indexed[fix_id])
+        except KeyError as exc:
+            raise UnknownFixError(f"Unknown fix ID: {fix_id}") from exc
+    return tuple(selected)
+
+
+def _select_receipts(
+    receipts: Sequence[ResolvedFix],
+    requested_fix_ids: Sequence[str] | None,
+) -> tuple[ResolvedFix, ...]:
+    indexed: dict[str, ResolvedFix] = {}
+    for receipt in receipts:
+        if not isinstance(receipt, ResolvedFix):
+            raise ValidationError("safe-fix application requires preview receipts")
+        fix_id = receipt.fix.id
+        if fix_id in indexed:
+            raise ValidationError(f"Duplicate fix ID: {fix_id}")
+        indexed[fix_id] = receipt
+    if requested_fix_ids is None:
+        return tuple(receipts)
+    if len(requested_fix_ids) != len(set(requested_fix_ids)):
+        raise ValidationError("Requested fix IDs must not contain duplicates")
+
+    selected: list[ResolvedFix] = []
+    for fix_id in requested_fix_ids:
+        try:
+            selected.append(indexed[fix_id])
+        except KeyError as exc:
+            raise UnknownFixError(f"Unknown fix ID: {fix_id}") from exc
+    return tuple(selected)
+
+
+def _locator_payload(locator: ParagraphLocator | None) -> object:
+    if locator is None:
+        return None
+    return {
+        "paragraph": locator.paragraph,
+        "exact": locator.exact,
+        "occurrence": locator.occurrence,
+    }
+
+
+def _fix_payload_digest(fix: SafeFix) -> str:
+    payload = {
+        "id": fix.id,
+        "finding_id": fix.finding_id,
+        "source_version": fix.source_version,
+        "locator": _locator_payload(fix.locator),
+        "before": fix.before,
+        "after": fix.after,
+        "safety_class": fix.safety_class,
+        "eligibility": fix.eligibility,
+        "status": fix.status,
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def _receipt_payload_digest(receipt: ResolvedFix) -> str:
+    claim_span = receipt.claim_span
+    payload = {
+        "card_digest": _fix_payload_digest(receipt.fix),
+        "start": receipt.start,
+        "end": receipt.end,
+        "source_contract_digest": receipt.source_contract_digest,
+        "protected_manifest_digest": receipt.protected_manifest_digest,
+        "claim_span": (
+            None
+            if claim_span is None
+            else {
+                "scope": claim_span.scope,
+                "start": claim_span.start,
+                "end": claim_span.end,
+                "text_digest": claim_span.text_digest,
+            }
+        ),
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def _protected_manifest_digest(
+    protected_spans: Sequence[ProtectedSpan],
+) -> str:
+    payload = sorted(
+        {
+            (span.start, span.end, span.kind)
+            for span in protected_spans
+        }
+    )
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def _validate_receipt_integrity(receipt: ResolvedFix) -> None:
+    if receipt.start < 0 or receipt.end <= receipt.start:
+        raise ValidationError(f"{receipt.fix.id} preview span is invalid")
+    if receipt.payload_digest != _receipt_payload_digest(
+        replace(receipt, payload_digest="")
+    ):
+        raise ValidationError(
+            f"{receipt.fix.id} payload changed after preview"
+        )
+    if not _SOURCE_VERSION_RE.fullmatch(receipt.protected_manifest_digest):
+        raise ValidationError(
+            f"{receipt.fix.id} protected manifest receipt is invalid"
+        )
+    if not _SOURCE_VERSION_RE.fullmatch(receipt.source_contract_digest):
+        raise ValidationError(
+            f"{receipt.fix.id} source contract receipt is invalid"
+        )
+
+
+def _finding_resolution(
+    finding_id: str,
+    findings: Mapping[str, object],
+) -> str:
+    try:
+        finding = findings[finding_id]
+    except KeyError as exc:
+        raise UnknownFindingError(f"Unknown finding ID: {finding_id}") from exc
+
+    if isinstance(finding, str):
+        return finding
+    if isinstance(finding, Mapping):
+        resolution = finding.get("resolution")
+        if isinstance(resolution, str):
+            return resolution
+    raise ValidationError(f"Finding {finding_id} has no string resolution")
+
+
+def _overlapping_fix_ids(resolved: Sequence[ResolvedFix]) -> frozenset[str]:
+    conflicts: set[str] = set()
+    ordered = sorted(resolved, key=lambda item: (item.start, item.end))
+    for index, left in enumerate(ordered):
+        for right in ordered[index + 1 :]:
+            if right.start >= left.end:
+                break
+            if left.start < right.end and right.start < left.end:
+                conflicts.add(left.fix.id)
+                conflicts.add(right.fix.id)
+    return frozenset(conflicts)
+
+
+def _validate_protected_spans(
+    source_text: str,
+    protected_spans: Sequence[ProtectedSpan] | None,
+) -> tuple[ProtectedSpan, ...]:
+    if protected_spans is None:
+        raise ValidationError(
+            "protected_spans must be supplied after scanning protected content"
+        )
+    validated: list[ProtectedSpan] = []
+    for span in protected_spans:
+        if not isinstance(span, ProtectedSpan):
+            raise ValidationError(
+                "protected_spans must contain ProtectedSpan records"
+            )
+        if (
+            isinstance(span.start, bool)
+            or isinstance(span.end, bool)
+            or not isinstance(span.start, int)
+            or not isinstance(span.end, int)
+        ):
+            raise ValidationError("protected span bounds must be integers")
+        if span.start < 0 or span.end <= span.start or span.end > len(source_text):
+            raise ValidationError("protected span is outside the source text")
+        if not isinstance(span.kind, str) or not span.kind.strip():
+            raise ValidationError("protected span kind must be non-empty")
+        validated.append(span)
+    validated.extend(
+        ProtectedSpan(start, end, "URL")
+        for start, end, _ in _extract_urls(source_text)
+    )
+    for pattern, kind in (
+        (_DIRECT_QUOTE_RE, "DIRECT_QUOTE"),
+        (_MULTIWORD_ENTITY_RE, "POTENTIAL_ENTITY"),
+        (_ALL_CAPS_ENTITY_RE, "POTENTIAL_ENTITY"),
+        (_LATIN_TITLECASE_ENTITY_RE, "POTENTIAL_ENTITY"),
+        (_CAMELCASE_ENTITY_RE, "POTENTIAL_ENTITY"),
+        (_CODE_SPAN_RE, "CODE_OR_IDENTIFIER"),
+    ):
+        validated.extend(
+            ProtectedSpan(match.start(), match.end(), kind)
+            for match in pattern.finditer(source_text)
+        )
+    unique = {
+        (span.start, span.end, span.kind): span
+        for span in validated
+    }
+    return tuple(
+        unique[key]
+        for key in sorted(unique)
+    )
+
+
+def _require_explicit_protected_spans(
+    source_text: str,
+    protected_spans: Sequence[ProtectedSpan] | None,
+) -> None:
+    if not isinstance(source_text, str):
+        raise SourceFormatError("Source text must be a string")
+    if protected_spans is None:
+        raise ValidationError(
+            "protected_spans must be supplied after scanning protected content"
+        )
+    if "\r" in source_text and protected_spans:
+        raise SourceFormatError(
+            "protected span offsets must target the canonical LF source"
+        )
+
+
+def _invalid_protected_change(
+    source_text: str,
+    resolved: ResolvedFix,
+    protected_spans: Sequence[ProtectedSpan],
+) -> str | None:
+    overlapping = sorted(
+        (
+            protected
+            for protected in protected_spans
+            if resolved.start < protected.end
+            and protected.start < resolved.end
+        ),
+        key=lambda span: (span.start, -span.end),
+    )
+    if not overlapping:
+        return None
+
+    for protected in overlapping:
+        exact = source_text[protected.start : protected.end]
+        if protected.kind == "CONFIRMED_QUANTITY":
+            protected_values = tuple(
+                atom.normalized for atom in _quantity_atoms(exact)
+            )
+            after_values = tuple(
+                atom.normalized for atom in _quantity_atoms(resolved.fix.after)
+            )
+            if (
+                not protected_values
+                or not _is_subsequence(protected_values, after_values)
+            ):
+                return protected.kind
+            continue
+        before_occurrences = _protected_occurrence_starts(
+            resolved.fix.before,
+            exact,
+            protected.kind,
+        )
+        after_occurrences = _protected_occurrence_starts(
+            resolved.fix.after,
+            exact,
+            protected.kind,
+        )
+        if len(after_occurrences) != len(before_occurrences):
+            return protected.kind
+
+    outermost: list[ProtectedSpan] = []
+    for protected in overlapping:
+        if (
+            protected.start < resolved.start
+            or protected.end > resolved.end
+        ):
+            return protected.kind
+        if (
+            outermost
+            and protected.start >= outermost[-1].start
+            and protected.end <= outermost[-1].end
+        ):
+            continue
+        if outermost and protected.start < outermost[-1].end:
+            return protected.kind
+        outermost.append(protected)
+
+    cursor = 0
+    for protected in outermost:
+        exact = source_text[protected.start : protected.end]
+        if protected.kind == "CONFIRMED_QUANTITY":
+            continue
+        matches = tuple(
+            start
+            for start in _protected_occurrence_starts(
+                resolved.fix.after,
+                exact,
+                protected.kind,
+            )
+            if start >= cursor
+        )
+        if not matches:
+            return protected.kind
+        cursor = matches[0] + len(exact)
+    return None
+
+
+def _protected_occurrence_starts(
+    text: str,
+    exact: str,
+    kind: str,
+) -> tuple[int, ...]:
+    if kind == "URL":
+        return tuple(
+            start
+            for start, _, value in _extract_urls(text)
+            if value == exact
+        )
+    left_boundary = r"(?<![\w])" if exact[:1].isalnum() else ""
+    right_boundary = r"(?![\w])" if exact[-1:].isalnum() else ""
+    pattern = re.compile(
+        f"{left_boundary}{re.escape(exact)}{right_boundary}"
+    )
+    return tuple(match.start() for match in pattern.finditer(text))
+
+
+def _extract_urls(text: str) -> tuple[tuple[int, int, str], ...]:
+    urls: list[tuple[int, int, str]] = []
+    for match in _URL_CANDIDATE_RE.finditer(text):
+        value = match.group(0)
+        while value and value[-1] in _URL_TRAILING_PUNCTUATION:
+            value = value[:-1]
+        while (
+            value.endswith(")")
+            and value.count(")") > value.count("(")
+        ):
+            value = value[:-1]
+        if value:
+            urls.append((match.start(), match.start() + len(value), value))
+    return tuple(urls)
+
+
+def _validate_content_change(
+    source_text: str,
+    resolved: ResolvedFix,
+    finding: object,
+) -> ResolvedClaimSpan | None:
+    fix = resolved.fix
+    if (
+        fix.before.count("\n") != fix.after.count("\n")
+        or _newline_run_signature(fix.before)
+        != _newline_run_signature(fix.after)
+        or _line_token_membership_changed(fix.before, fix.after)
+    ):
+        raise UnsafeContentChangeError(
+            f"{fix.id} changes paragraph or line boundaries"
+        )
+
+    _validate_safety_class_change(source_text, fix, finding)
+
+    before_quantities = _quantity_atoms(fix.before)
+    after_quantities = _quantity_atoms(fix.after)
+    resolved_claim = _validate_atom_change(
+        source_text,
+        resolved,
+        finding,
+        before_quantities,
+        after_quantities,
+        "quantitative value",
+    )
+
+    before_temporal = _temporal_atoms(fix.before)
+    after_temporal = _temporal_atoms(fix.after)
+    temporal_claim = _validate_atom_change(
+        source_text,
+        resolved,
+        finding,
+        before_temporal,
+        after_temporal,
+        "date or period",
+    )
+    if (
+        resolved_claim is not None
+        and temporal_claim is not None
+        and resolved_claim != temporal_claim
+    ):
+        raise UnsafeContentChangeError(
+            f"{fix.id} removes values from different claim spans"
+        )
+    resolved_claim = resolved_claim or temporal_claim
+
+    if (
+        fix.safety_class == "REMOVE_UNSUPPORTED_CLAIM"
+        and fix.after != ""
+    ):
+        raise UnsafeContentChangeError(
+            f"{fix.id} must remove the complete unsupported claim"
+        )
+
+    before_urls = {value for _, _, value in _extract_urls(fix.before)}
+    after_urls = {value for _, _, value in _extract_urls(fix.after)}
+    new_urls = after_urls - before_urls
+    source_urls = {value for _, _, value in _extract_urls(source_text)}
+    unavailable_urls = {
+        url for url in new_urls if url not in source_urls
+    }
+    if unavailable_urls:
+        values = ", ".join(sorted(unavailable_urls))
+        raise UnsafeContentChangeError(
+            f"{fix.id} introduces URLs absent from the source: {values}"
+        )
+
+    before_markers = {
+        match.group(0).casefold()
+        for match in _STRONG_CONTENT_MARKER_RE.finditer(fix.before)
+    }
+    new_markers = {
+        match.group(0).casefold()
+        for match in _STRONG_CONTENT_MARKER_RE.finditer(fix.after)
+    } - before_markers
+    if new_markers:
+        values = ", ".join(sorted(new_markers))
+        raise UnsafeContentChangeError(
+            f"{fix.id} introduces a stronger factual marker: {values}"
+        )
+
+    source_protected_values = _automatic_protected_values(source_text)
+    introduced_values = (
+        _automatic_protected_values(fix.after)
+        - _automatic_protected_values(fix.before)
+        - source_protected_values
+    )
+    if introduced_values:
+        values = ", ".join(sorted(introduced_values))
+        raise UnsafeContentChangeError(
+            f"{fix.id} introduces an entity or protected token absent "
+            f"from the source: {values}"
+        )
+    return resolved_claim
+
+
+def _newline_run_signature(text: str) -> tuple[int, ...]:
+    return tuple(len(match.group(0)) for match in re.finditer(r"\n+", text))
+
+
+def _line_token_membership_changed(before: str, after: str) -> bool:
+    """Return whether an unchanged token crossed a newline boundary."""
+    before_tokens, before_lines = _tokens_with_line_numbers(before)
+    after_tokens, after_lines = _tokens_with_line_numbers(after)
+    matcher = SequenceMatcher(
+        None,
+        before_tokens,
+        after_tokens,
+        autojunk=False,
+    )
+    return any(
+        before_lines[before_start + offset]
+        != after_lines[after_start + offset]
+        for before_start, after_start, size in matcher.get_matching_blocks()
+        for offset in range(size)
+    )
+
+
+def _tokens_with_line_numbers(
+    text: str,
+) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    tokens: list[str] = []
+    line_numbers: list[int] = []
+    for line_number, line in enumerate(text.split("\n")):
+        line_tokens = _lexical_tokens(line)
+        tokens.extend(line_tokens)
+        line_numbers.extend([line_number] * len(line_tokens))
+    return tuple(tokens), tuple(line_numbers)
+
+
+def _validate_safety_class_change(
+    source_text: str,
+    fix: SafeFix,
+    finding: object,
+) -> None:
+    support = _finding_claim_support(finding)
+    if fix.safety_class == "WEAKEN_TO_SUPPORTED":
+        if support != "PARTIALLY_SUPPORTED_IN_PACKAGE":
+            raise UnsafeContentChangeError(
+                f"{fix.id} can weaken only a partially supported claim"
+            )
+    elif fix.safety_class == "REMOVE_UNSUPPORTED_PART":
+        if support not in {
+            "PARTIALLY_SUPPORTED_IN_PACKAGE",
+            "NOT_SUPPORTED_IN_PACKAGE",
+        }:
+            raise UnsafeContentChangeError(
+                f"{fix.id} can remove only an unsupported claim part"
+            )
+        if not _is_word_subsequence(fix.after, fix.before):
+            raise UnsafeContentChangeError(
+                f"{fix.id} changes content instead of only removing it"
+            )
+    elif fix.safety_class == "REMOVE_UNSUPPORTED_CLAIM":
+        if support != "NOT_SUPPORTED_IN_PACKAGE":
+            raise UnsafeContentChangeError(
+                f"{fix.id} can remove only a fully unsupported claim"
+            )
+    elif fix.safety_class == "TYPOGRAPHY_ONLY":
+        before_tokens = _lexical_tokens(_mask_factual_atoms(fix.before))
+        after_tokens = _lexical_tokens(_mask_factual_atoms(fix.after))
+        if before_tokens != after_tokens:
+            raise UnsafeContentChangeError(
+                f"{fix.id} changes words in a typography-only fix"
+            )
+    elif fix.safety_class == "LANGUAGE_UNAMBIGUOUS":
+        _validate_unambiguous_language_change(fix)
+
+    if fix.safety_class == "ADD_EXISTING_ATTRIBUTION":
+        source_tokens = set(_lexical_tokens(source_text))
+        added_tokens = (
+            set(_lexical_tokens(fix.after))
+            - set(_lexical_tokens(fix.before))
+        )
+        if not added_tokens.issubset(source_tokens):
+            values = ", ".join(sorted(added_tokens - source_tokens))
+            raise UnsafeContentChangeError(
+                f"{fix.id} attribution introduces source-absent words: "
+                f"{values}"
+            )
+
+
+def _finding_claim_support(finding: object) -> str | None:
+    if not isinstance(finding, Mapping):
+        return None
+    support = finding.get("claim_support", finding.get("support"))
+    if isinstance(support, str):
+        return support
+    return None
+
+
+def _validate_unambiguous_language_change(fix: SafeFix) -> None:
+    before_tokens = _lexical_tokens(_mask_factual_atoms(fix.before))
+    after_tokens = _lexical_tokens(_mask_factual_atoms(fix.after))
+    if len(before_tokens) != len(after_tokens):
+        raise UnsafeContentChangeError(
+            f"{fix.id} language fix adds or removes lexical content"
+        )
+    for before, after in zip(before_tokens, after_tokens):
+        if before == after:
+            continue
+        if _edit_distance(before, after, limit=2) <= 2:
+            continue
+        raise UnsafeContentChangeError(
+            f"{fix.id} language fix changes meaning-bearing words"
+        )
+
+
+def _mask_factual_atoms(text: str) -> str:
+    spans = [
+        (atom.start, atom.end)
+        for atom in (*_quantity_atoms(text), *_temporal_atoms(text))
+    ]
+    if not spans:
+        return text
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    masked = text
+    for start, end in reversed(merged):
+        masked = masked[:start] + " FACTUAL_ATOM " + masked[end:]
+    return masked
+
+
+def _lexical_tokens(text: str) -> tuple[str, ...]:
+    return tuple(
+        token.casefold()
+        for token in re.findall(
+            r"[A-Za-zА-Яа-яЁё0-9]+(?:[-‑][A-Za-zА-Яа-яЁё0-9]+)*",
+            text,
+        )
+    )
+
+
+def _is_word_subsequence(candidate_text: str, original_text: str) -> bool:
+    candidate = _lexical_tokens(_mask_factual_atoms(candidate_text))
+    original = _lexical_tokens(_mask_factual_atoms(original_text))
+    return _is_subsequence(candidate, original)
+
+
+def _edit_distance(left: str, right: str, *, limit: int) -> int:
+    if abs(len(left) - len(right)) > limit:
+        return limit + 1
+    previous = list(range(len(right) + 1))
+    for left_index, left_char in enumerate(left, start=1):
+        current = [left_index]
+        row_minimum = left_index
+        for right_index, right_char in enumerate(right, start=1):
+            value = min(
+                current[-1] + 1,
+                previous[right_index] + 1,
+                previous[right_index - 1]
+                + (left_char != right_char),
+            )
+            current.append(value)
+            row_minimum = min(row_minimum, value)
+        if row_minimum > limit:
+            return limit + 1
+        previous = current
+    return previous[-1]
+
+
+def _automatic_protected_values(text: str) -> set[str]:
+    values = {value for _, _, value in _extract_urls(text)}
+    for pattern in (
+        _DIRECT_QUOTE_RE,
+        _MULTIWORD_ENTITY_RE,
+        _ALL_CAPS_ENTITY_RE,
+        _LATIN_TITLECASE_ENTITY_RE,
+        _CAMELCASE_ENTITY_RE,
+        _CODE_SPAN_RE,
+    ):
+        values.update(match.group(0) for match in pattern.finditer(text))
+    return values
+
+
+def _validate_atom_change(
+    source_text: str,
+    resolved: ResolvedFix,
+    finding: object,
+    before_atoms: Sequence[QuantityAtom | TemporalAtom],
+    after_atoms: Sequence[QuantityAtom | TemporalAtom],
+    atom_label: str,
+) -> ResolvedClaimSpan | None:
+    fix = resolved.fix
+    before_values = tuple(atom.normalized for atom in before_atoms)
+    after_values = tuple(atom.normalized for atom in after_atoms)
+    if after_values == before_values:
+        return None
+    if not _is_subsequence(after_values, before_values):
+        raise UnsafeContentChangeError(
+            f"{fix.id} introduces, reorders or changes a {atom_label}"
+        )
+
+    claim_span = _resolve_finding_claim_span(
+        source_text,
+        fix.finding_id,
+        finding,
+    )
+    removed_indices = {
+        index
+        for index, atom in enumerate(before_atoms)
+        if resolved.start + atom.start >= claim_span.start
+        and resolved.start + atom.end <= claim_span.end
+    }
+    if not removed_indices:
+        raise UnsafeContentChangeError(
+            f"{fix.id} removes a {atom_label} outside the linked claim"
+        )
+    expected_after = tuple(
+        atom.normalized
+        for index, atom in enumerate(before_atoms)
+        if index not in removed_indices
+    )
+    if after_values != expected_after:
+        raise UnsafeContentChangeError(
+            f"{fix.id} must remove exactly the {atom_label}s inside "
+            "the linked claim span"
+        )
+
+    if (
+        resolved.start > claim_span.start
+        or resolved.end < claim_span.end
+    ):
+        raise UnsafeContentChangeError(
+            f"{fix.id} does not remove the complete linked claim span"
+        )
+    for index in sorted(removed_indices):
+        atom = before_atoms[index]
+        atom_start = resolved.start + atom.start
+        atom_end = resolved.start + atom.end
+        if atom_start < claim_span.start or atom_end > claim_span.end:
+            raise UnsafeContentChangeError(
+                f"{fix.id} removes a {atom_label} outside "
+                "the linked unsupported claim"
+            )
+
+    if fix.safety_class == "REMOVE_UNSUPPORTED_CLAIM":
+        if claim_span.scope != "CLAIM":
+            raise UnsafeContentChangeError(
+                f"{fix.id} requires a CLAIM boundary"
+            )
+        if (
+            resolved.start != claim_span.start
+            or resolved.end != claim_span.end
+            or fix.after != ""
+        ):
+            raise UnsafeContentChangeError(
+                f"{fix.id} must delete exactly the complete claim span"
+            )
+    elif fix.safety_class == "REMOVE_UNSUPPORTED_PART":
+        if claim_span.scope != "SUBCLAIM":
+            raise UnsafeContentChangeError(
+                f"{fix.id} requires a SUBCLAIM boundary"
+            )
+        relative_start = claim_span.start - resolved.start
+        relative_end = claim_span.end - resolved.start
+        remainder = (
+            fix.before[:relative_start]
+            + fix.before[relative_end:]
+        )
+        if fix.after not in _allowed_subclaim_remainders(remainder):
+            raise UnsafeContentChangeError(
+                f"{fix.id} changes more than the linked unsupported subclaim"
+            )
+    else:
+        raise UnsafeContentChangeError(
+            f"{fix.id} removes a quantitative value without an allowed "
+            "claim-removal safety class"
+        )
+    return claim_span
+
+
+def _resolve_finding_claim_span(
+    source_text: str,
+    finding_id: str,
+    finding: object,
+) -> ResolvedClaimSpan:
+    if not isinstance(finding, Mapping):
+        raise UnsafeContentChangeError(
+            f"{finding_id} must declare claim_span for numeric removal"
+        )
+    record = finding.get("claim_span")
+    if not isinstance(record, Mapping):
+        raise UnsafeContentChangeError(
+            f"{finding_id} must declare claim_span for numeric removal"
+        )
+    scope = record.get("scope")
+    locator_value = record.get("locator")
+    if scope not in {"CLAIM", "SUBCLAIM"}:
+        raise UnsafeContentChangeError(
+            f"{finding_id}.claim_span.scope must be CLAIM or SUBCLAIM"
+        )
+    if not isinstance(locator_value, Mapping):
+        raise UnsafeContentChangeError(
+            f"{finding_id}.claim_span.locator must be an object"
+        )
+    try:
+        locator = ParagraphLocator.from_mapping(locator_value)
+        start, end = _resolve_locator_span(
+            source_text,
+            locator,
+            f"{finding_id}.claim_span",
+        )
+    except (ValidationError, StaleFixError, FixConflictError) as exc:
+        raise UnsafeContentChangeError(str(exc)) from exc
+    exact = source_text[start:end]
+    digest = f"sha256:{hashlib.sha256(exact.encode('utf-8')).hexdigest()}"
+    return ResolvedClaimSpan(
+        scope=scope,
+        start=start,
+        end=end,
+        text_digest=digest,
+    )
+
+
+def _allowed_subclaim_remainders(remainder: str) -> frozenset[str]:
+    variants = {remainder}
+    cleaned = remainder.strip()
+    cleaned = re.sub(r"^[,;:—–-]+\s*", "", cleaned)
+    cleaned = re.sub(r"\s*[,;:—–-]+$", "", cleaned)
+    variants.add(cleaned)
+    if cleaned:
+        first_alpha = next(
+            (index for index, char in enumerate(cleaned) if char.isalpha()),
+            None,
+        )
+        if first_alpha is not None:
+            variants.add(
+                cleaned[:first_alpha]
+                + cleaned[first_alpha].upper()
+                + cleaned[first_alpha + 1 :]
+            )
+    return frozenset(variants)
+
+
+def _quantity_atoms(text: str) -> tuple[QuantityAtom, ...]:
+    atoms: list[QuantityAtom] = []
+    for match in _QUANTITY_RE.finditer(text):
+        sign_before = match.group("sign_before") or ""
+        sign_after = match.group("sign_after") or ""
+        if sign_before and sign_after:
+            raise UnsafeContentChangeError(
+                "A quantitative value contains more than one sign"
+            )
+        sign = sign_before or sign_after
+        if sign in {"−", "–", "—"}:
+            sign = "-"
+        currency_prefix = _normalize_unit(match.group("currency_prefix"))
+        currency_suffix = _normalize_unit(match.group("currency_suffix"))
+        number = _normalize_number(match.group("number"))
+        range_number = match.group("range_number")
+        if range_number:
+            number = f"{number}-{_normalize_number(range_number)}"
+        unit = _normalize_unit(match.group("unit"))
+        scale_by_unit = {
+            "thousand": Decimal("1000"),
+            "million": Decimal("1000000"),
+            "billion": Decimal("1000000000"),
+        }
+        if unit in scale_by_unit:
+            number = _scale_normalized_number(
+                number,
+                scale_by_unit[unit],
+            )
+            unit = ""
+        if currency_prefix:
+            unit = (
+                currency_prefix
+                if not unit
+                else f"{currency_prefix}+{unit}"
+            )
+        if currency_suffix:
+            unit = (
+                currency_suffix
+                if not unit
+                else f"{unit}+{currency_suffix}"
+            )
+        raw_match = match.group(0)
+        leading_whitespace = len(raw_match) - len(raw_match.lstrip())
+        atoms.append(
+            QuantityAtom(
+                start=match.start() + leading_whitespace,
+                end=match.end(),
+                normalized=f"{sign}{number}|{unit}",
+            )
+        )
+    return tuple(atoms)
+
+
+def _temporal_atoms(text: str) -> tuple[TemporalAtom, ...]:
+    atoms: list[TemporalAtom] = []
+    for match in _NUMERIC_DATE_RE.finditer(text):
+        year = match.group("year")
+        atoms.append(
+            TemporalAtom(
+                start=match.start(),
+                end=match.end(),
+                normalized=(
+                    f"date:{int(year):04d}-"
+                    f"{int(match.group('month')):02d}-"
+                    f"{int(match.group('day')):02d}"
+                ),
+            )
+        )
+    for match in _QUARTER_RE.finditer(text):
+        value = match.group("value").casefold()
+        if value.startswith("перв"):
+            value = "1"
+        elif value.startswith("втор"):
+            value = "2"
+        elif value.startswith("трет"):
+            value = "3"
+        elif value.startswith(("четвёрт", "четверт")):
+            value = "4"
+        atoms.append(
+            TemporalAtom(
+                start=match.start(),
+                end=match.end(),
+                normalized=f"quarter:{value.upper()}",
+            )
+        )
+    for match in _HALF_YEAR_RE.finditer(text):
+        value = match.group("value").casefold()
+        if value.startswith("перв"):
+            value = "1"
+        elif value.startswith("втор"):
+            value = "2"
+        atoms.append(
+            TemporalAtom(
+                start=match.start(),
+                end=match.end(),
+                normalized=f"half-year:{value.upper()}",
+            )
+        )
+    for match in _MONTH_RE.finditer(text):
+        prefix = _normalize_temporal_prefix(match.group("prefix"))
+        month = _MONTH_FORMS[match.group("month").casefold()]
+        atoms.append(
+            TemporalAtom(
+                start=match.start(),
+                end=match.end(),
+                normalized=f"month:{prefix}:{month}",
+            )
+        )
+    for match in _TEMPORAL_UNIT_RE.finditer(text):
+        prefix = _normalize_temporal_prefix(match.group("prefix"))
+        qualifier = (match.group("qualifier") or "").casefold()
+        atoms.append(
+            TemporalAtom(
+                start=match.start(),
+                end=match.end(),
+                normalized=(
+                    f"period:{prefix}:{qualifier}:"
+                    f"{_normalize_temporal_unit(match.group('unit'))}"
+                ),
+            )
+        )
+    for pattern, prefix in (
+        (_RELATIVE_DATE_RE, "relative"),
+        (_FREQUENCY_RE, "frequency"),
+    ):
+        atoms.extend(
+            TemporalAtom(
+                start=match.start(),
+                end=match.end(),
+                normalized=f"{prefix}:{match.group(0).casefold()}",
+            )
+            for match in pattern.finditer(text)
+        )
+    return tuple(
+        sorted(
+            {
+                (atom.start, atom.end, atom.normalized): atom
+                for atom in atoms
+            }.values(),
+            key=lambda atom: (atom.start, atom.end, atom.normalized),
+        )
+    )
+
+
+def _normalize_temporal_prefix(value: str | None) -> str:
+    if value is None:
+        return ""
+    return re.sub(r"\s+", " ", value.casefold()).strip()
+
+
+def _normalize_temporal_unit(value: str) -> str:
+    lowered = value.casefold()
+    if lowered.startswith("секунд"):
+        return "second"
+    if lowered.startswith("минут"):
+        return "minute"
+    if lowered.startswith("час"):
+        return "hour"
+    if lowered.startswith("сутк"):
+        return "day"
+    if lowered in {"день", "дня", "дней"}:
+        return "day"
+    if lowered.startswith("недел"):
+        return "week"
+    if lowered.startswith("месяц"):
+        return "month"
+    if lowered.startswith("квартал"):
+        return "quarter"
+    if lowered.startswith("полугоди") or lowered == "полгода":
+        return "half-year"
+    return "year"
+
+
+def _scale_normalized_number(number: str, scale: Decimal) -> str:
+    values: list[str] = []
+    for part in number.split("-"):
+        try:
+            scaled = Decimal(part) * scale
+        except InvalidOperation as exc:
+            raise UnsafeContentChangeError(
+                f"Cannot normalize scaled quantity: {number}"
+            ) from exc
+        values.append(_decimal_text(scaled))
+    return "-".join(values)
+
+
+def _decimal_text(value: Decimal) -> str:
+    normalized = value.normalize()
+    if normalized == normalized.to_integral():
+        return str(normalized.quantize(Decimal("1")))
+    return format(normalized, "f")
+
+
+def _normalize_number(value: str) -> str:
+    lowered = value.casefold()
+    if lowered in _VULGAR_FRACTION_VALUES:
+        return _VULGAR_FRACTION_VALUES[lowered]
+    if re.search(r"\d", lowered):
+        decimal_text = re.sub(
+            r"[ \u00a0\u202f]",
+            "",
+            lowered,
+        ).replace(",", ".")
+        try:
+            return _decimal_text(Decimal(decimal_text))
+        except InvalidOperation as exc:
+            raise UnsafeContentChangeError(
+                f"Cannot normalize numeric value: {value}"
+            ) from exc
+
+    current = 0
+    total = 0
+    for token in re.findall(r"[а-яё]+", lowered):
+        if token in _NUMBER_WORD_VALUES:
+            current += _NUMBER_WORD_VALUES[token]
+            continue
+        scale = _NUMBER_SCALE_VALUES.get(token)
+        if scale is None:
+            raise UnsafeContentChangeError(
+                f"Unrecognized Russian number word: {token}"
+            )
+        total += max(current, 1) * scale
+        current = 0
+    return str(total + current)
+
+
+def _normalize_unit(value: str | None) -> str:
+    if value is None:
+        return ""
+    lowered = value.lower().rstrip(".")
+    months = {
+        "января": "month:01",
+        "февраля": "month:02",
+        "марта": "month:03",
+        "апреля": "month:04",
+        "мая": "month:05",
+        "июня": "month:06",
+        "июля": "month:07",
+        "августа": "month:08",
+        "сентября": "month:09",
+        "октября": "month:10",
+        "ноября": "month:11",
+        "декабря": "month:12",
+    }
+    if lowered in months:
+        return months[lowered]
+    if lowered == "%" or lowered.startswith("процент"):
+        return "%"
+    if lowered.startswith(("тыс", "тысяч")):
+        return "thousand"
+    if lowered.startswith(("млн", "миллион")):
+        return "million"
+    if lowered.startswith(("млрд", "миллиард")):
+        return "billion"
+    if lowered in {"мс", "ms"}:
+        return "millisecond"
+    if lowered == "с":
+        return "second"
+    if lowered.startswith(("сек", "секунд")):
+        return "second"
+    if lowered.startswith(("мин", "минут")):
+        return "minute"
+    if lowered.startswith("час"):
+        return "hour"
+    if lowered in {"день", "дня", "дней"}:
+        return "day"
+    if lowered.startswith("недел"):
+        return "week"
+    if lowered.startswith("месяц"):
+        return "month"
+    if lowered in {"год", "года", "лет"}:
+        return "year"
+    if lowered in {"кг"} or lowered.startswith("килограмм"):
+        return "kilogram"
+    if lowered.startswith("тонн"):
+        return "tonne"
+    if lowered in {"₽"} or lowered.startswith(("руб", "рубл")):
+        return "rouble"
+    if lowered.startswith("доллар"):
+        return "dollar"
+    if lowered in {"€", "евро"}:
+        return "euro"
+    if lowered == "$":
+        return "dollar"
+    if lowered == "£":
+        return "pound"
+    if lowered == "¥":
+        return "yen"
+    return f"raw:{lowered}"
+
+
+def _is_subsequence(
+    candidate: Sequence[str],
+    original: Sequence[str],
+) -> bool:
+    if not candidate:
+        return True
+    candidate_index = 0
+    for item in original:
+        if item == candidate[candidate_index]:
+            candidate_index += 1
+            if candidate_index == len(candidate):
+                return True
+    return False
+
+
+__all__ = [
+    "ApplyResult",
+    "DEFAULT_STATE_MACHINE_PATH",
+    "FixConflictError",
+    "FixOutcome",
+    "InvalidTransitionError",
+    "ParagraphLocator",
+    "ProtectedFragmentError",
+    "ProtectedSpan",
+    "QuantityAtom",
+    "ResolvedClaimSpan",
+    "ResolvedFix",
+    "SafeFix",
+    "SafeFixStateMachine",
+    "SourceFormatError",
+    "SourceMaterial",
+    "StaleFixError",
+    "TemporalAtom",
+    "UnknownFindingError",
+    "UnknownFixError",
+    "UnsafeContentChangeError",
+    "ValidationError",
+    "apply_fixes",
+    "approve_fixes",
+    "calculate_source_version",
+    "load_state_machine",
+    "parse_fixes",
+    "preview_fixes",
+    "transition_fix",
+]
