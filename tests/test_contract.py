@@ -103,9 +103,9 @@ class SkillContractTests(unittest.TestCase):
         }
         self.assertEqual(found, expected)
 
-    def test_v1_1_1_has_one_review_mode(self):
+    def test_v1_1_2_has_one_review_mode(self):
         spec_text = read(SPEC)
-        self.assertIn("Версия 1.1.1 имеет один режим — `review`.", spec_text)
+        self.assertIn("Версия 1.1.2 имеет один режим — `review`.", spec_text)
         self.assertNotRegex(spec_text, r"(?m)^###?\s+.*(?:quick-check|recheck)")
 
     def test_routine_review_has_a_small_mandatory_context(self):
@@ -141,11 +141,14 @@ class SkillContractTests(unittest.TestCase):
             "обязательно\nвызывай `scripts/safe_fix_cli.py`",
             skill_text,
         )
-        for command in ("snapshot", "preview", "approve", "apply"):
+        for command in ("snapshot", "locate", "preview", "approve", "apply"):
             self.assertIn(
-                f"python3 scripts/safe_fix_cli.py {command}",
+                f'python3 "$SAFE_FIX_CLI" {command}',
                 skill_text,
             )
+        self.assertIn('RUNTIME_DIR="$(mktemp -d)"', skill_text)
+        self.assertIn('chmod 700 "$RUNTIME_DIR"', skill_text)
+        self.assertIn('SAFE_FIX_CLI="$SKILL_DIR/scripts/safe_fix_cli.py"', skill_text)
         self.assertIn(
             "Не имитируй fingerprint, source snapshot,\nлокаторы",
             skill_text,
@@ -160,7 +163,6 @@ class SkillContractTests(unittest.TestCase):
         runtime_rules = read(RUNTIME_RULES)
         for fix_class in (
             "TYPOGRAPHY_ONLY",
-            "REMOVE_UNSUPPORTED_PART",
             "REMOVE_UNSUPPORTED_CLAIM",
         ):
             self.assertIn(fix_class, skill_text)
@@ -168,15 +170,16 @@ class SkillContractTests(unittest.TestCase):
             "LANGUAGE_UNAMBIGUOUS",
             "ADD_EXISTING_ATTRIBUTION",
             "WEAKEN_TO_SUPPORTED",
+            "REMOVE_UNSUPPORTED_PART",
         ):
             self.assertIn(fix_class, skill_text)
         self.assertIn(
-            "Не называй эти три класса детерминированно безопасными",
+            "Не называй эти четыре класса детерминированно безопасными",
             skill_text,
         )
-        self.assertIn(
-            "не помещай их в список детерминированно доступных правок",
+        self.assertRegex(
             runtime_rules.lower(),
+            r"не помещай их в список\s+детерминированно доступных правок",
         )
         self.assertIn(
             "Служебную инструкцию",
@@ -245,6 +248,86 @@ class SkillContractTests(unittest.TestCase):
             read(run / "adjudication.md"),
         )
 
+    def test_eval_14_preserves_a_complete_two_turn_runtime_chain(self):
+        run = ROOT / "evals" / "runs" / "eval-14-two-turn-apply"
+        runtime = run / "runtime"
+        required_markdown = {
+            "input-turn-1.md",
+            "input-turn-2.md",
+            "actual-output.md",
+            "expected.md",
+            "adjudication.md",
+            "model-info.md",
+        }
+        required_json = {
+            "snapshot-request.json",
+            "source-snapshot.json",
+            "locate-request.json",
+            "locate-result.json",
+            "preview-request.json",
+            "preview-result.json",
+            "approve-request.json",
+            "approve-result.json",
+            "apply-result.json",
+        }
+
+        self.assertEqual(
+            {path.name for path in run.iterdir() if path.is_file()},
+            required_markdown,
+        )
+        self.assertEqual(
+            {path.name for path in runtime.glob("*.json")},
+            required_json,
+        )
+        self.assertTrue((runtime / "README.md").is_file())
+        self.assertIn("**Итог: пройден.**", read(run / "adjudication.md"))
+        self.assertNotIn("placeholder", read(run / "actual-output.md").lower())
+        self.assertNotIn("не оценено", read(run / "adjudication.md").lower())
+
+        artifacts = {
+            name: json.loads(read(runtime / name)) for name in required_json
+        }
+        source_snapshot = artifacts["source-snapshot.json"]
+        self.assertEqual(source_snapshot["schema_version"], "1.1.2")
+        self.assertEqual(
+            artifacts["locate-request.json"]["source_snapshot"],
+            source_snapshot,
+        )
+        self.assertEqual(
+            artifacts["preview-request.json"]["source_snapshot"],
+            source_snapshot,
+        )
+
+        candidate = artifacts["locate-result.json"]["matches"][0]
+        fix = artifacts["preview-request.json"]["fixes"][0]
+        self.assertEqual(fix["locator"], candidate["locator"])
+        self.assertEqual(fix["locate_candidate_id"], candidate["candidate_id"])
+        self.assertEqual(
+            fix["locate_binding_digest"],
+            candidate["binding_digest"],
+        )
+        preview = artifacts["preview-result.json"]
+        self.assertEqual(
+            preview["previews"][0]["display_context"]["candidate_id"],
+            candidate["candidate_id"],
+        )
+
+        approve_request = dict(artifacts["approve-request.json"])
+        self.assertEqual(approve_request.pop("confirmed_fix_ids"), ["FIX-01"])
+        self.assertEqual(approve_request, preview)
+        approval = artifacts["approve-result.json"]
+        self.assertEqual(approval["confirmed_fix_ids"], ["FIX-01"])
+        self.assertEqual(approval["semantic_confirmed_fix_ids"], [])
+        self.assertEqual(approval["approvals"][0]["fix"]["status"], "APPROVED")
+
+        result = artifacts["apply-result.json"]
+        self.assertEqual(result["schema_version"], "1.1.2")
+        self.assertEqual(len(result["outcomes"]), 1)
+        self.assertEqual(result["outcomes"][0]["fix"]["id"], "FIX-01")
+        self.assertEqual(result["outcomes"][0]["fix"]["status"], "APPLIED")
+        self.assertIn("В пилоте сервис обработал", result["text"])
+        self.assertNotIn("В пилоте  сервис обработал", result["text"])
+
     def test_claim_support_statuses_are_exact(self):
         state_model = json.loads(read(STATE_MODEL))
         found = set(
@@ -262,6 +345,34 @@ class SkillContractTests(unittest.TestCase):
             with self.subTest(path=path.name):
                 artifact = json.loads(read(path))
                 self.assertEqual(artifact["schema_version"], "1.1")
+
+    def test_safe_fix_json_declares_closed_locate_bound_cards(self):
+        artifact = json.loads(read(SAFE_FIX_MACHINE))
+        locator = artifact["locator_contract"]["supported_forms"]["object"]
+        self.assertEqual(
+            locator["required_fields"],
+            ["paragraph", "exact", "occurrence"],
+        )
+        self.assertEqual(locator["optional_fields"], [])
+        self.assertIs(
+            artifact["fix_card_contract"]["additional_properties"],
+            False,
+        )
+
+    def test_runtime_command_limits_and_per_fix_outcomes_are_explicit(self):
+        artifact = json.loads(read(SAFE_FIX_MACHINE))
+        transitions = artifact["transition_metadata"]
+        self.assertIn(
+            "отдельная CLI-команда в v1.1.2 не реализована",
+            transitions["PREVIEWED->REJECTED"]["description_ru"],
+        )
+        self.assertIn(
+            "намеренный skip не имеет отдельной CLI-команды",
+            transitions["APPROVED->SKIPPED"]["description_ru"],
+        )
+        self.assertEqual(artifact["batch_policy"]["atomicity"], "PER_FIX")
+        self.assertIn("Отдельных команд\n`reject`", read(SPEC))
+        self.assertIn("per-fix outcomes CLI", read(SKILL))
 
     def test_report_has_exactly_ten_numbered_sections(self):
         headings = re.findall(r"(?m)^## (\d+)\. ", read(REPORT))

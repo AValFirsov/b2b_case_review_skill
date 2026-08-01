@@ -26,6 +26,7 @@ from safe_fix_engine import (  # noqa: E402
     approve_fixes,
     calculate_source_version,
     load_state_machine,
+    locate_candidates,
     paragraph_spans,
     parse_fixes,
     preview_fixes,
@@ -73,6 +74,7 @@ class SafeFixEngineTests(unittest.TestCase):
             "LANGUAGE_UNAMBIGUOUS",
             "ADD_EXISTING_ATTRIBUTION",
             "WEAKEN_TO_SUPPORTED",
+            "REMOVE_UNSUPPORTED_PART",
         }
         return approve_fixes(
             previews,
@@ -93,6 +95,13 @@ class SafeFixEngineTests(unittest.TestCase):
             ((0, 6), (8, 9)),
         )
 
+    def test_parse_fixes_rejects_unknown_card_fields(self):
+        record = dict(self.cases["fixes"][0])
+        record["future_field"] = True
+
+        with self.assertRaisesRegex(ValidationError, "future_field"):
+            parse_fixes([record])
+
     def make_fix(
         self,
         source,
@@ -102,19 +111,29 @@ class SafeFixEngineTests(unittest.TestCase):
         safety_class="LANGUAGE_UNAMBIGUOUS",
         paragraph=1,
     ):
+        source_material = SourceMaterial.from_text(source)
+        candidates = locate_candidates(source_material, before)
+        selected = next(
+            candidate
+            for candidate in candidates
+            if candidate.locator.paragraph == paragraph
+            and candidate.locator.occurrence == 1
+        )
         return parse_fixes(
             [
                 {
                     "id": "FIX-99",
                     "finding_id": "F-99",
                     "source_version": calculate_source_version(
-                        SourceMaterial.from_text(source)
+                        source_material
                     ),
                     "locator": {
-                        "paragraph": paragraph,
-                        "exact": before,
-                        "occurrence": 1,
+                        "paragraph": selected.locator.paragraph,
+                        "exact": selected.locator.exact,
+                        "occurrence": selected.locator.occurrence,
                     },
+                    "locate_candidate_id": selected.candidate_id,
+                    "locate_binding_digest": selected.binding_digest,
                     "before": before,
                     "after": after,
                     "safety_class": safety_class,
@@ -125,6 +144,7 @@ class SafeFixEngineTests(unittest.TestCase):
                             "LANGUAGE_UNAMBIGUOUS",
                             "ADD_EXISTING_ATTRIBUTION",
                             "WEAKEN_TO_SUPPORTED",
+                            "REMOVE_UNSUPPORTED_PART",
                         }
                         else "SAFE"
                     ),
@@ -286,14 +306,17 @@ class SafeFixEngineTests(unittest.TestCase):
                 ["FIX-01"],
             )
 
-    def test_preview_detects_ambiguous_locator(self):
-        with self.assertRaises(FixConflictError):
+    def test_preview_rejects_locator_not_bound_to_locate_candidate(self):
+        fix = replace(
+            self.by_id["FIX-04"],
+            locator=replace(self.by_id["FIX-04"].locator, occurrence=None),
+        )
+        with self.assertRaisesRegex(StaleFixError, "locate candidate"):
             self.preview(
                 self.source,
-                self.fixes,
+                [fix],
                 self.findings,
                 self.machine,
-                ["FIX-04"],
             )
 
     def test_preview_detects_overlapping_fixes(self):
@@ -444,7 +467,85 @@ class SafeFixEngineTests(unittest.TestCase):
         )
         self.assertEqual(previews[0].fix.status, "PREVIEWED")
 
-    def test_percentage_typography_preserves_value(self):
+    def test_complete_unsupported_claim_without_atoms_can_be_removed(self):
+        source = "Сервис временно недоступен."
+        fix = self.make_fix(
+            source,
+            source,
+            "",
+            safety_class="REMOVE_UNSUPPORTED_CLAIM",
+        )
+        previews = self.preview(
+            source,
+            [fix],
+            {"F-99": self.claim_finding(source)},
+            self.machine,
+        )
+        self.assertEqual(previews[0].fix.status, "PREVIEWED")
+        self.assertIsNotNone(previews[0].claim_span)
+
+    def test_deterministic_claim_removal_requires_complete_paragraph(self):
+        source = "Сервис не работает. Остальной контекст сохраняется."
+        for before in ("не ", "Сервис не работает."):
+            with self.subTest(before=before):
+                fix = self.make_fix(
+                    source,
+                    before,
+                    "",
+                    safety_class="REMOVE_UNSUPPORTED_CLAIM",
+                )
+                finding = self.claim_finding(before)
+                with self.assertRaisesRegex(
+                    UnsafeContentChangeError,
+                    "complete paragraph",
+                ):
+                    self.preview(
+                        source,
+                        [fix],
+                        {"F-99": finding},
+                        self.machine,
+                    )
+
+    def test_every_claim_removal_requires_claim_span(self):
+        cases = [
+            (
+                "Сервис временно недоступен.",
+                "",
+                "REMOVE_UNSUPPORTED_CLAIM",
+                "NOT_SUPPORTED_IN_PACKAGE",
+            ),
+            (
+                "Сервис работает в пилоте.",
+                "Сервис работает.",
+                "REMOVE_UNSUPPORTED_PART",
+                "PARTIALLY_SUPPORTED_IN_PACKAGE",
+            ),
+        ]
+        for source, after, safety_class, claim_support in cases:
+            with self.subTest(safety_class=safety_class):
+                fix = self.make_fix(
+                    source,
+                    source,
+                    after,
+                    safety_class=safety_class,
+                )
+                with self.assertRaisesRegex(
+                    UnsafeContentChangeError,
+                    "claim_span",
+                ):
+                    self.preview(
+                        source,
+                        [fix],
+                        {
+                            "F-99": {
+                                "resolution": "OPEN",
+                                "claim_support": claim_support,
+                            }
+                        },
+                        self.machine,
+                    )
+
+    def test_typography_rejects_removing_a_whitespace_boundary(self):
         source = "Рост составил 40 %."
         fix = self.make_fix(
             source,
@@ -452,13 +553,70 @@ class SafeFixEngineTests(unittest.TestCase):
             "40%",
             safety_class="TYPOGRAPHY_ONLY",
         )
-        previews = self.preview(
-            source,
-            [fix],
-            {"F-99": "OPEN"},
-            self.machine,
-        )
-        self.assertEqual(previews[0].fix.status, "PREVIEWED")
+        with self.assertRaises(UnsafeContentChangeError):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": "OPEN"},
+                self.machine,
+            )
+
+    def test_typography_allowlist_accepts_only_spacing_changes(self):
+        cases = [
+            ("Сервис  работает.", "Сервис работает."),
+            ("Сервис\u00a0работает.", "Сервис работает."),
+            ("Сервис\tработает.", "Сервис работает."),
+        ]
+        for source, after in cases:
+            with self.subTest(source=source):
+                fix = self.make_fix(
+                    source,
+                    source,
+                    after,
+                    safety_class="TYPOGRAPHY_ONLY",
+                )
+                previews = self.preview(
+                    source,
+                    [fix],
+                    {"F-99": "OPEN"},
+                    self.machine,
+                )
+                self.assertEqual(previews[0].fix.status, "PREVIEWED")
+
+    def test_typography_allowlist_rejects_punctuation_semantic_changes(self):
+        cases = [
+            (
+                "Казнить, нельзя помиловать.",
+                "Казнить нельзя, помиловать.",
+            ),
+            ("Результат: подтверждён.", "Результат подтверждён."),
+            ("Первое; второе.", "Первое, второе."),
+            ("Результат (подтверждён).", "Результат подтверждён."),
+            ("Результат подтверждён.", "Результат подтверждён!"),
+            ("Рост составил 40 %.", "Рост составил 40%."),
+            ("Баланс – 20 рублей.", "Баланс –20 рублей."),
+            ("Баланс – 20 рублей.", "Баланс -20 рублей."),
+            ("У нас одна команда.", "У нас первая команда."),
+            ("Это один вариант.", "Это первый вариант."),
+        ]
+        for source, after in cases:
+            with self.subTest(after=after):
+                fix = self.make_fix(
+                    source,
+                    source,
+                    after,
+                    safety_class="TYPOGRAPHY_ONLY",
+                )
+                with self.assertRaisesRegex(
+                    UnsafeContentChangeError,
+                    "horizontal-whitespace boundary|non-whitespace",
+                ):
+                    self.preview(
+                        source,
+                        [fix],
+                        {"F-99": "OPEN"},
+                        self.machine,
+                    )
 
     def test_compound_numbers_dates_units_and_signs_cannot_change(self):
         cases = [
@@ -498,6 +656,120 @@ class SafeFixEngineTests(unittest.TestCase):
                 self.machine,
             )
 
+    def test_arbitrary_fragment_cannot_pose_as_complete_claim(self):
+        source = "Сервис стабильно работает."
+        fix = self.make_fix(
+            source,
+            "стабильно ",
+            "",
+            safety_class="REMOVE_UNSUPPORTED_CLAIM",
+        )
+        with self.assertRaisesRegex(
+            UnsafeContentChangeError,
+            "complete claim span",
+        ):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": self.claim_finding(source)},
+                self.machine,
+            )
+
+    def test_claim_removal_rejects_punctuation_only_span(self):
+        for safety_class, scope in (
+            ("REMOVE_UNSUPPORTED_CLAIM", "CLAIM"),
+            ("REMOVE_UNSUPPORTED_PART", "SUBCLAIM"),
+        ):
+            with self.subTest(safety_class=safety_class):
+                source = "Сервис, работает."
+                fix = self.make_fix(
+                    source,
+                    ",",
+                    "",
+                    safety_class=safety_class,
+                )
+                finding = self.claim_finding(",", scope=scope)
+                if safety_class == "REMOVE_UNSUPPORTED_PART":
+                    finding["claim_support"] = (
+                        "PARTIALLY_SUPPORTED_IN_PACKAGE"
+                    )
+                with self.assertRaisesRegex(
+                    UnsafeContentChangeError,
+                    "no claim content",
+                ):
+                    self.preview(
+                        source,
+                        [fix],
+                        {"F-99": finding},
+                        self.machine,
+                    )
+
+    def test_sensitive_subclaim_deletions_require_semantic_review(self):
+        cases = [
+            ("Сервис не работает", "Сервис работает", "не "),
+            (
+                "Результат не гарантирован",
+                "Результат гарантирован",
+                "не ",
+            ),
+            ("Рост только в пилоте", "Рост в пилоте", "только "),
+            ("Не более 20%", "20%", "Не более "),
+            (
+                "Результат есть, но ограничен",
+                "Результат есть, ограничен",
+                "но ",
+            ),
+            ("Сервис иногда работает", "Сервис работает", "иногда "),
+            ("Сервис частично работает", "Сервис работает", "частично "),
+            ("Сервис обычно работает", "Сервис работает", "обычно "),
+            (
+                "Сервис предположительно работает",
+                "Сервис работает",
+                "предположительно ",
+            ),
+            ("Сервис возможно работает", "Сервис работает", "возможно "),
+            (
+                "Сервис потенциально работает",
+                "Сервис работает",
+                "потенциально ",
+            ),
+            ("Сервис редко работает", "Сервис работает", "редко "),
+            ("Сервис временно работает", "Сервис работает", "временно "),
+        ]
+        for source, after, claim_exact in cases:
+            with self.subTest(source=source):
+                fix = self.make_fix(
+                    source,
+                    source,
+                    after,
+                    safety_class="REMOVE_UNSUPPORTED_PART",
+                )
+                finding = self.claim_finding(
+                    claim_exact,
+                    scope="SUBCLAIM",
+                    claim_support="PARTIALLY_SUPPORTED_IN_PACKAGE",
+                )
+                previews = self.preview(
+                    source,
+                    [fix],
+                    {"F-99": finding},
+                    self.machine,
+                )
+                self.assertEqual(
+                    previews[0].fix.eligibility,
+                    "NEEDS_DECISION",
+                )
+                with self.assertRaisesRegex(
+                    ValidationError,
+                    "semantic confirmation",
+                ):
+                    approve_fixes(
+                        previews,
+                        self.machine,
+                        ["FIX-99"],
+                        semantic_confirmed_fix_ids=[],
+                    )
+
     def test_numeric_claim_cannot_be_replaced_with_blank_paragraph(self):
         source = "Выручка выросла на 40%."
         fix = self.make_fix(
@@ -516,8 +788,8 @@ class SafeFixEngineTests(unittest.TestCase):
 
     def test_linked_unsupported_numeric_subclaim_can_be_removed(self):
         source = (
-            "Продажи выросли на 40%, "
-            "выручка составила 10 млн."
+            "Продажи выросли на 40%. "
+            "Выручка составила 10 млн."
         )
         fix = self.make_fix(
             source,
@@ -526,7 +798,7 @@ class SafeFixEngineTests(unittest.TestCase):
             safety_class="REMOVE_UNSUPPORTED_PART",
         )
         finding = self.claim_finding(
-            "Продажи выросли на 40%, ",
+            "Продажи выросли на 40%. ",
             scope="SUBCLAIM",
         )
         previews = self.preview(
@@ -1203,7 +1475,7 @@ class SafeFixEngineTests(unittest.TestCase):
         fix = self.make_fix(
             source,
             source,
-            "Подтверждено 40%.",
+            "подтверждено 40%.",
             safety_class="REMOVE_UNSUPPORTED_PART",
         )
         finding = self.claim_finding(

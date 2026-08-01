@@ -89,7 +89,7 @@
       {
         "id": "APPLY-06",
         "label_ru": "Исходный фрагмент совпал однозначно",
-        "description_ru": "Для строкового locator before найден ровно один раз; объектный locator с occurrence выбирает одно явно указанное точное вхождение без нормализации пробелов или регистра."
+        "description_ru": "Объектный locator с occurrence и binding из locate выбирает одно явно указанное точное вхождение без нормализации пробелов или регистра."
       },
       {
         "id": "APPLY-07",
@@ -189,8 +189,7 @@
     "description_ru": "Правка адресуется к одному абзацу канонической извлечённой версии материала.",
     "type": "PARAGRAPH",
     "index_base": 1,
-    "format": "paragraph-<index>",
-    "pattern": "^paragraph-[1-9][0-9]*$",
+    "format": "OBJECT_FROM_LOCATE",
     "paragraph_order": {
       "label_ru": "Порядок абзацев",
       "description_ru": "Нумерация начинается с 1 и следует порядку абзацев в полной извлечённой версии, использованной для source_fingerprint."
@@ -200,27 +199,45 @@
       "description_ru": "before сопоставляется с содержимым указанного абзаца посимвольно, с учётом регистра и без нормализации пробелов."
     },
     "supported_forms": {
-      "string": {
-        "label_ru": "Локатор абзаца",
-        "description_ru": "Строка paragraph-N; before должен встретиться в абзаце ровно один раз."
-      },
       "object": {
         "label_ru": "Локатор точного вхождения",
-        "description_ru": "Объект с 1-based paragraph, точным exact и необязательным 1-based occurrence. occurrence разрешает выбрать конкретное вхождение, когда одинаковый before повторяется в одном абзаце.",
+        "description_ru": "Объект из результата locate с обязательными 1-based paragraph и occurrence, а также точным exact. occurrence однозначно указывает конкретное вхождение, даже когда before встречается один раз.",
         "required_fields": [
           "paragraph",
-          "exact"
-        ],
-        "optional_fields": [
+          "exact",
           "occurrence"
         ],
+        "optional_fields": [],
         "paragraph_index_base": 1,
         "occurrence_index_base": 1,
         "matching": "EXACT"
       }
     },
+    "candidate_generation": "CLI_LOCATE_ONLY",
+    "candidate_fields": [
+      "candidate_id",
+      "locator",
+      "context_before",
+      "exact",
+      "context_after",
+      "binding_digest"
+    ],
+    "display_context_code_points": 48,
+    "preview_recomputes_display_context": true,
+    "fix_binding_fields": [
+      "locate_candidate_id",
+      "locate_binding_digest"
+    ],
+    "binding_digest_fields": [
+      "source_version",
+      "candidate_id",
+      "locator",
+      "context_before",
+      "context_after"
+    ],
+    "preview_requires_exact_candidate_binding": true,
     "zero_matches_result": "STALE",
-    "multiple_matches_without_occurrence_result": "CONFLICT",
+    "missing_occurrence_result": "REJECT",
     "explicit_occurrence_result": "SELECT_DECLARED_EXACT_MATCH"
   },
   "protected_span_policy": {
@@ -246,16 +263,26 @@
   },
   "preview_receipt_policy": {
     "label_ru": "Чек целостности предпросмотра",
-    "description_ru": "Подтверждение и применение принимают только карточки из предпросмотра с совпадающими хешами payload, абсолютных диапазонов, границы утверждения, типа входа и манифеста защищённых фрагментов.",
+    "description_ru": "Подтверждение и применение проверяют внутреннюю согласованность карточек предпросмотра по хешам payload, абсолютных диапазонов, границы утверждения, пользовательского контекста места, типа входа и манифеста защищённых фрагментов. Публичный SHA-256 обнаруживает случайную или непересчитанную подмену, но без доверенного внешнего хранилища не доказывает происхождение карточки и не защищает от вызывающего процесса, который пересчитал хеш.",
     "hash_algorithm": "SHA-256",
     "approval_input": "PREVIEW_RECEIPT_ONLY",
     "approval_confirmation": "EXPLICIT_FIX_ID_LIST",
     "application_input": "APPROVED_PREVIEW_RECEIPT_ONLY",
-    "protected_manifest_reuse": "EXACT_DIGEST_MATCH"
+    "protected_manifest_reuse": "EXACT_DIGEST_MATCH",
+    "display_context_source": "CLI_RESOLVED_SPAN",
+    "display_context_receipt_binding": "EXACT_DIGEST_MATCH",
+    "display_context_fields": [
+      "candidate_id",
+      "paragraph_lead",
+      "context_before",
+      "exact",
+      "context_after"
+    ]
   },
   "finding_claim_span_contract": {
     "label_ru": "Граница неподтверждённого утверждения",
-    "description_ru": "Удаление количественного значения разрешено только по claim_span связанного открытого finding; граница разрешается тем же точным locator-контрактом и фиксируется в чеке предпросмотра.",
+    "description_ru": "Любое REMOVE_UNSUPPORTED_PART или REMOVE_UNSUPPORTED_CLAIM разрешено только по claim_span связанного открытого finding; граница разрешается тем же точным locator-контрактом и фиксируется в чеке предпросмотра.",
+    "required_for_all_removals": true,
     "required_for_removed_quantity": true,
     "required_for_removed_date_or_period": true,
     "field": "finding.claim_span",
@@ -271,6 +298,8 @@
       ],
       "scope": "CLAIM",
       "replacement_equals_claim_span": true,
+      "fix_span_equals_claim_span": true,
+      "complete_paragraph_required": true,
       "after_exactly_empty": true
     },
     "subclaim": {
@@ -281,7 +310,13 @@
       ],
       "scope": "SUBCLAIM",
       "removed_quantity_inside_span": true,
-      "other_content_changes": "BOUNDARY_CLEANUP_ONLY"
+      "exact_contiguous_deletion": true,
+      "other_content_changes": "BOUNDARY_CLEANUP_ONLY",
+      "boundary_cleanup_allowlist": [
+        "HORIZONTAL_WHITESPACE_AT_JOIN",
+        "SPACE_BEFORE_EXISTING_PUNCTUATION"
+      ],
+      "semantic_confirmation_required": true
     }
   },
   "content_guard": {
@@ -291,19 +326,25 @@
     "date_period_equivalence": "NORMALIZED_VALUE",
     "paragraph_boundary_policy": "PRESERVE_NEWLINE_RUN_STRUCTURE",
     "language_unambiguous_policy": "NO_LEXICAL_ADDITION_AND_MAX_EDIT_DISTANCE_2",
+    "typography_only_policy": "ALLOWLIST_ONLY",
+    "typography_only_allowlist": [
+      "EXISTING_HORIZONTAL_WHITESPACE_RUN_NORMALIZATION"
+    ],
+    "typography_whitespace_boundary_change": "REJECT",
+    "typography_punctuation_change": "REJECT",
     "unknown_semantic_change": "REQUIRE_EXPLICIT_PREVIEW_AND_DECLARED_SUPPORT"
   },
   "semantic_confirmation_policy": {
     "label_ru": "Отдельное смысловое подтверждение",
-    "description_ru": "Движок детерминированно доказывает применимость только типографики и удаления неподтверждённого содержания. Языковая правка, добавление существующей атрибуции и ослабление утверждения остаются редакторскими предложениями и требуют отдельного подтверждения смысла.",
+    "description_ru": "Движок детерминированно доказывает применимость только нормализации существующих пробельных интервалов и удаления целого неподтверждённого абзаца. Удаление части, языковая правка, добавление существующей атрибуции и ослабление утверждения требуют отдельного подтверждения смысла.",
     "deterministic_safety_classes": [
       "REMOVE_UNSUPPORTED_CLAIM",
-      "REMOVE_UNSUPPORTED_PART",
       "TYPOGRAPHY_ONLY"
     ],
     "editorial_safety_classes": [
       "ADD_EXISTING_ATTRIBUTION",
       "LANGUAGE_UNAMBIGUOUS",
+      "REMOVE_UNSUPPORTED_PART",
       "WEAKEN_TO_SUPPORTED"
     ],
     "preview_eligibility": "NEEDS_DECISION",
@@ -336,7 +377,7 @@
     },
     "REJECTED": {
       "label_ru": "Отклонена",
-      "description_ru": "Пользователь отклонил правку после предпросмотра."
+      "description_ru": "Пользователь отклонил правку после предпросмотра. В v1.1.2 это состояние фиксируется в редакционном отчёте: отдельной CLI-команды reject пока нет."
     },
     "STALE": {
       "label_ru": "Устарела",
@@ -348,7 +389,7 @@
     },
     "SKIPPED": {
       "label_ru": "Пропущена",
-      "description_ru": "Подтверждённая правка намеренно не применена; причина зафиксирована."
+      "description_ru": "Runtime может вернуть это состояние как автоматический per-fix outcome. Намеренный пользовательский skip с причиной остаётся формальным состоянием: отдельной CLI-команды для него в v1.1.2 нет."
     }
   },
   "transition_metadata": {
@@ -362,7 +403,7 @@
     },
     "PREVIEWED->REJECTED": {
       "label_ru": "Отклонить правку",
-      "description_ru": "Зафиксировать явный отказ пользователя от показанной карточки."
+      "description_ru": "Формально зафиксировать явный отказ пользователя от показанной карточки; отдельная CLI-команда в v1.1.2 не реализована."
     },
     "APPROVED->APPLIED": {
       "label_ru": "Применить правку",
@@ -378,17 +419,20 @@
     },
     "APPROVED->SKIPPED": {
       "label_ru": "Пропустить правку",
-      "description_ru": "Завершить карточку без изменения текста с обязательной причиной пропуска."
+      "description_ru": "Формально завершить карточку без изменения текста с обязательной причиной пропуска; намеренный skip не имеет отдельной CLI-команды в v1.1.2. Автоматический SKIPPED может вернуть apply."
     }
   },
   "fix_card_contract": {
     "label_ru": "Контракт карточки правки",
-    "description_ru": "Минимальный набор полей, необходимый для предпросмотра и безопасного применения.",
+    "description_ru": "Точный закрытый набор полей для предпросмотра и безопасного применения; дополнительные свойства запрещены.",
+    "additional_properties": false,
     "required_fields": [
       "id",
       "finding_id",
       "source_version",
       "locator",
+      "locate_candidate_id",
+      "locate_binding_digest",
       "before",
       "after",
       "safety_class",
@@ -413,12 +457,21 @@
       },
       "locator": {
         "label_ru": "Местоположение",
-        "description_ru": "Строка paragraph-N либо документированная объектная форма с точным вхождением по контракту locator_contract.",
-        "string_pattern": "^paragraph-[1-9][0-9]*$"
+        "description_ru": "Объектная форма точного вхождения, дословно перенесённая из locate по контракту locator_contract."
+      },
+      "locate_candidate_id": {
+        "label_ru": "Кандидат locate",
+        "description_ru": "Идентификатор выбранного CLI-кандидата формата LOC-<положительное целое>.",
+        "pattern": "^LOC-(?=[0-9]*[1-9])[0-9]+$"
+      },
+      "locate_binding_digest": {
+        "label_ru": "Связка locate",
+        "description_ru": "SHA-256 binding_digest выбранного CLI-кандидата.",
+        "pattern": "^sha256:[0-9a-f]{64}$"
       },
       "before": {
         "label_ru": "Исходный фрагмент",
-        "description_ru": "Непустой точный фрагмент: для строкового locator требуется одно вхождение, для объектного locator допустим явно выбранный occurrence."
+        "description_ru": "Непустой точный фрагмент, совпадающий с exact выбранного locate-кандидата."
       },
       "after": {
         "label_ru": "Новый фрагмент",

@@ -24,12 +24,6 @@
       "FIX-05",
       "FIX-06"
     ],
-    "finding_overrides": {
-      "F-04": {
-        "resolution": "OPEN",
-        "claim_support": "NOT_SUPPORTED_IN_PACKAGE"
-      }
-    },
     "expected_terminal_status": "CONFLICT",
     "expected_error": "safe-fix negative case overlapping_fixes: terminal status CONFLICT"
   }

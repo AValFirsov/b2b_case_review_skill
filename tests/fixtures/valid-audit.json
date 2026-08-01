@@ -63,7 +63,13 @@
       "id": "FIX-01",
       "finding_id": "F-01",
       "source_version": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-      "locator": "paragraph-2",
+      "locator": {
+        "paragraph": 2,
+        "exact": "тестовый фрагмент",
+        "occurrence": 1
+      },
+      "locate_candidate_id": "LOC-01",
+      "locate_binding_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
       "before": "тестовый фрагмент",
       "after": "исправленный фрагмент",
       "safety_class": "LANGUAGE_UNAMBIGUOUS",

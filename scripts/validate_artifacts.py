@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the deterministic repository artifacts for b2b-case-review v1.1.1.
+"""Validate the deterministic repository artifacts for b2b-case-review v1.1.2.
 
 The validator deliberately covers only versioned repository artifacts and
 structured test fixtures. It does not claim to validate arbitrary free-form
@@ -48,6 +48,7 @@ REQUIRED_NEGATIVE_SAFE_FIX_SCENARIOS = {
 SEMANTIC_CONFIRMATION_SAFETY_CLASSES = {
     "ADD_EXISTING_ATTRIBUTION",
     "LANGUAGE_UNAMBIGUOUS",
+    "REMOVE_UNSUPPORTED_PART",
     "WEAKEN_TO_SUPPORTED",
 }
 
@@ -828,15 +829,17 @@ def validate_safe_fix_machine(
         "safe-fix paragraph locator must be 1-based",
     )
     _require(
-        locator.get("pattern") == r"^paragraph-[1-9][0-9]*$",
-        "safe-fix locator pattern is incompatible",
+        locator.get("format") == "OBJECT_FROM_LOCATE",
+        "safe-fix locator format is incompatible",
     )
     forms = locator.get("supported_forms")
     object_form = forms.get("object") if isinstance(forms, Mapping) else None
     _require(
         isinstance(object_form, Mapping)
-        and object_form.get("required_fields") == ["paragraph", "exact"]
-        and object_form.get("optional_fields") == ["occurrence"]
+        and set(forms) == {"object"}
+        and object_form.get("required_fields")
+        == ["paragraph", "exact", "occurrence"]
+        and object_form.get("optional_fields") == []
         and object_form.get("paragraph_index_base") == 1
         and object_form.get("occurrence_index_base") == 1
         and object_form.get("matching") == "EXACT",
@@ -844,11 +847,36 @@ def validate_safe_fix_machine(
     )
     _require(
         locator.get("zero_matches_result") == "STALE"
-        and locator.get("multiple_matches_without_occurrence_result")
-        == "CONFLICT"
+        and locator.get("missing_occurrence_result") == "REJECT"
         and locator.get("explicit_occurrence_result")
         == "SELECT_DECLARED_EXACT_MATCH",
         "safe-fix locator result policy is incomplete",
+    )
+    _require(
+        locator.get("candidate_generation") == "CLI_LOCATE_ONLY"
+        and locator.get("candidate_fields")
+        == [
+            "candidate_id",
+            "locator",
+            "context_before",
+            "exact",
+            "context_after",
+            "binding_digest",
+        ]
+        and locator.get("display_context_code_points") == 48
+        and locator.get("preview_recomputes_display_context") is True
+        and locator.get("fix_binding_fields")
+        == ["locate_candidate_id", "locate_binding_digest"]
+        and locator.get("binding_digest_fields")
+        == [
+            "source_version",
+            "candidate_id",
+            "locator",
+            "context_before",
+            "context_after",
+        ]
+        and locator.get("preview_requires_exact_candidate_binding") is True,
+        "safe-fix locate candidate contract is incomplete",
     )
     protected_policy = state_machine.get("protected_span_policy")
     _require(
@@ -886,12 +914,25 @@ def validate_safe_fix_machine(
         and receipt_policy.get("application_input")
         == "APPROVED_PREVIEW_RECEIPT_ONLY"
         and receipt_policy.get("protected_manifest_reuse")
-        == "EXACT_DIGEST_MATCH",
+        == "EXACT_DIGEST_MATCH"
+        and receipt_policy.get("display_context_source")
+        == "CLI_RESOLVED_SPAN"
+        and receipt_policy.get("display_context_receipt_binding")
+        == "EXACT_DIGEST_MATCH"
+        and receipt_policy.get("display_context_fields")
+        == [
+            "candidate_id",
+            "paragraph_lead",
+            "context_before",
+            "exact",
+            "context_after",
+        ],
         "safe-fix preview receipt policy is incomplete",
     )
     claim_span_contract = state_machine.get("finding_claim_span_contract")
     _require(
         isinstance(claim_span_contract, Mapping)
+        and claim_span_contract.get("required_for_all_removals") is True
         and claim_span_contract.get("required_for_removed_quantity") is True
         and claim_span_contract.get("required_for_removed_date_or_period")
         is True
@@ -907,12 +948,24 @@ def validate_safe_fix_machine(
         isinstance(complete_claim, Mapping)
         and complete_claim.get("allowed_support")
         == ["NOT_SUPPORTED_IN_PACKAGE"]
+        and complete_claim.get("fix_span_equals_claim_span") is True
+        and complete_claim.get("complete_paragraph_required") is True
+        and complete_claim.get("after_exactly_empty") is True
         and isinstance(subclaim, Mapping)
         and subclaim.get("allowed_support")
         == [
             "PARTIALLY_SUPPORTED_IN_PACKAGE",
             "NOT_SUPPORTED_IN_PACKAGE",
-        ],
+        ]
+        and subclaim.get("exact_contiguous_deletion") is True
+        and subclaim.get("other_content_changes")
+        == "BOUNDARY_CLEANUP_ONLY"
+        and subclaim.get("boundary_cleanup_allowlist")
+        == [
+            "HORIZONTAL_WHITESPACE_AT_JOIN",
+            "SPACE_BEFORE_EXISTING_PUNCTUATION",
+        ]
+        and subclaim.get("semantic_confirmation_required") is True,
         "safe-fix claim support contract is incomplete",
     )
     content_guard = state_machine.get("content_guard")
@@ -926,6 +979,12 @@ def validate_safe_fix_machine(
         == "PRESERVE_NEWLINE_RUN_STRUCTURE"
         and content_guard.get("language_unambiguous_policy")
         == "NO_LEXICAL_ADDITION_AND_MAX_EDIT_DISTANCE_2"
+        and content_guard.get("typography_only_policy") == "ALLOWLIST_ONLY"
+        and content_guard.get("typography_only_allowlist")
+        == ["EXISTING_HORIZONTAL_WHITESPACE_RUN_NORMALIZATION"]
+        and content_guard.get("typography_whitespace_boundary_change")
+        == "REJECT"
+        and content_guard.get("typography_punctuation_change") == "REJECT"
         and content_guard.get("unknown_semantic_change")
         == "REQUIRE_EXPLICIT_PREVIEW_AND_DECLARED_SUPPORT",
         "safe-fix content guard is incomplete",
@@ -944,6 +1003,8 @@ def validate_safe_fix_machine(
             "finding_id",
             "source_version",
             "locator",
+            "locate_candidate_id",
+            "locate_binding_digest",
             "before",
             "after",
             "safety_class",
@@ -951,6 +1012,10 @@ def validate_safe_fix_machine(
             "status",
         ],
         "safe-fix required card fields are incomplete",
+    )
+    _require(
+        fix_card.get("additional_properties") is False,
+        "safe-fix card must reject additional properties",
     )
     field_rules = fix_card.get("field_rules")
     _require(
@@ -1454,10 +1519,6 @@ def validate_audit_fixture(
             f"{location}.source_version is invalid",
         )
         locator = safe_fix.get("locator")
-        locator_is_string = (
-            isinstance(locator, str)
-            and re.fullmatch(r"paragraph-[1-9][0-9]*", locator) is not None
-        )
         locator_is_object = (
             isinstance(locator, Mapping)
             and isinstance(locator.get("paragraph"), int)
@@ -1465,18 +1526,32 @@ def validate_audit_fixture(
             and locator.get("paragraph") >= 1
             and isinstance(locator.get("exact"), str)
             and bool(locator.get("exact"))
-            and (
-                locator.get("occurrence") is None
-                or (
-                    isinstance(locator.get("occurrence"), int)
-                    and not isinstance(locator.get("occurrence"), bool)
-                    and locator.get("occurrence") >= 1
-                )
-            )
+            and isinstance(locator.get("occurrence"), int)
+            and not isinstance(locator.get("occurrence"), bool)
+            and locator.get("occurrence") >= 1
+            and set(locator) == {"paragraph", "exact", "occurrence"}
         )
         _require(
-            locator_is_string or locator_is_object,
+            locator_is_object,
             f"{location}.locator is invalid",
+        )
+        _require(
+            isinstance(safe_fix.get("locate_candidate_id"), str)
+            and re.fullmatch(
+                r"LOC-(?=[0-9]*[1-9])[0-9]+",
+                safe_fix["locate_candidate_id"],
+            )
+            is not None,
+            f"{location}.locate_candidate_id is invalid",
+        )
+        _require(
+            isinstance(safe_fix.get("locate_binding_digest"), str)
+            and re.fullmatch(
+                r"sha256:[0-9a-f]{64}",
+                safe_fix["locate_binding_digest"],
+            )
+            is not None,
+            f"{location}.locate_binding_digest is invalid",
         )
         _require_text(safe_fix.get("before"), f"{location}.before")
         _require(
@@ -1487,11 +1562,10 @@ def validate_audit_fixture(
             safe_fix.get("before") != safe_fix.get("after"),
             f"{location}.after must change the source fragment",
         )
-        if locator_is_object:
-            _require(
-                locator.get("exact") == safe_fix.get("before"),
-                f"{location}.locator.exact must equal before",
-            )
+        _require(
+            locator.get("exact") == safe_fix.get("before"),
+            f"{location}.locator.exact must equal before",
+        )
         validate_known_code(
             state_model,
             "fix_safety_class",

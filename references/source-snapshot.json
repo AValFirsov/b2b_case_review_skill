@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.1.1",
+  "schema_version": "1.1.2",
   "input_type": "TEXT",
   "extraction_basis": "USER_TEXT",
   "index_unit": "UNICODE_CODE_POINT",
