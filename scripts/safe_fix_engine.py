@@ -413,6 +413,20 @@ _ALLOWED_SAFETY_CLASSES = frozenset(
         "REMOVE_UNSUPPORTED_CLAIM",
     }
 )
+_DETERMINISTIC_SAFETY_CLASSES = frozenset(
+    {
+        "TYPOGRAPHY_ONLY",
+        "REMOVE_UNSUPPORTED_PART",
+        "REMOVE_UNSUPPORTED_CLAIM",
+    }
+)
+_SEMANTIC_CONFIRMATION_SAFETY_CLASSES = frozenset(
+    {
+        "LANGUAGE_UNAMBIGUOUS",
+        "ADD_EXISTING_ATTRIBUTION",
+        "WEAKEN_TO_SUPPORTED",
+    }
+)
 _ALLOWED_ELIGIBILITY = frozenset(
     {"SAFE", "NEEDS_DATA", "NEEDS_DECISION", "UNSAFE"}
 )
@@ -705,6 +719,7 @@ class ResolvedFix:
     protected_manifest_digest: str = ""
     claim_span: ResolvedClaimSpan | None = None
     source_contract_digest: str = ""
+    semantic_confirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -854,6 +869,7 @@ def load_state_machine(
         or protected_policy.get("normalized_kinds")
         != {"CONFIRMED_QUANTITY": "PRESERVE_NORMALIZED_VALUE"}
         or protected_policy.get("coordinate_space") != "CANONICAL_LF_TEXT"
+        or protected_policy.get("index_unit") != "UNICODE_CODE_POINT"
     ):
         raise ValidationError("protected_span_policy is incompatible")
     overlap_policy = protected_policy.get("overlap_policy")
@@ -922,6 +938,27 @@ def load_state_machine(
         != "REQUIRE_EXPLICIT_PREVIEW_AND_DECLARED_SUPPORT"
     ):
         raise ValidationError("content_guard is incompatible")
+
+    semantic_policy = data.get("semantic_confirmation_policy")
+    if (
+        not isinstance(semantic_policy, Mapping)
+        or semantic_policy.get("deterministic_safety_classes")
+        != sorted(_DETERMINISTIC_SAFETY_CLASSES)
+        or semantic_policy.get("editorial_safety_classes")
+        != sorted(_SEMANTIC_CONFIRMATION_SAFETY_CLASSES)
+        or semantic_policy.get("preview_eligibility") != "NEEDS_DECISION"
+        or semantic_policy.get("legacy_safe_input")
+        != "DOWNGRADE_TO_NEEDS_DECISION"
+        or semantic_policy.get("approval_confirmation")
+        != "EXPLICIT_SEMANTIC_CONFIRMED_FIX_ID_LIST"
+        or semantic_policy.get("receipt_binding") is not True
+        or semantic_policy.get("application_requires_confirmation") is not True
+        or semantic_policy.get("supported_replacement_field")
+        != "finding.supported_replacement"
+        or semantic_policy.get("attribution_source_policy")
+        != "ONE_CONTIGUOUS_ADDED_TOKEN_RUN_PRESENT_IN_SOURCE"
+    ):
+        raise ValidationError("semantic_confirmation_policy is incompatible")
 
     preconditions = data.get("preconditions")
     if not isinstance(preconditions, Mapping):
@@ -993,6 +1030,25 @@ def transition_fix(
     )
 
 
+def _prepare_fix_for_preview(fix: SafeFix) -> SafeFix:
+    """Return the eligibility that the runtime can actually establish."""
+    if fix.safety_class in _DETERMINISTIC_SAFETY_CLASSES:
+        if fix.eligibility != "SAFE":
+            raise ValidationError(
+                f"{fix.id} deterministic fix must have SAFE eligibility"
+            )
+        return fix
+
+    if fix.safety_class in _SEMANTIC_CONFIRMATION_SAFETY_CLASSES:
+        if fix.eligibility not in {"SAFE", "NEEDS_DECISION"}:
+            raise ValidationError(
+                f"{fix.id} semantic fix must have NEEDS_DECISION eligibility"
+            )
+        return replace(fix, eligibility="NEEDS_DECISION")
+
+    raise ValidationError(f"{fix.id} has unsupported safety_class")
+
+
 def preview_fixes(
     source: SourceMaterial,
     fixes: Sequence[SafeFix],
@@ -1002,7 +1058,7 @@ def preview_fixes(
     *,
     protected_spans: Sequence[ProtectedSpan] | None = None,
 ) -> tuple[ResolvedFix, ...]:
-    """Resolve fixes and return tamper-evident PREVIEWED receipts."""
+    """Resolve fixes and return integrity-checked PREVIEWED receipts."""
     source_material = _validate_source_material(source)
     source_text = source_material.text
     _require_explicit_protected_spans(source_text, protected_spans)
@@ -1018,10 +1074,9 @@ def preview_fixes(
     )
     manifest_digest = _protected_manifest_digest(protected)
 
-    for fix in selected:
+    for submitted_fix in selected:
+        fix = _prepare_fix_for_preview(submitted_fix)
         state_machine.transition(fix.status, "PREVIEWED")
-        if fix.eligibility != "SAFE":
-            raise ValidationError(f"{fix.id} is not eligible for safe application")
         if _finding_resolution(fix.finding_id, findings) != "OPEN":
             raise ValidationError(f"{fix.finding_id} is not open")
         if fix.source_version != current_version:
@@ -1068,8 +1123,10 @@ def approve_fixes(
     previews: Sequence[ResolvedFix],
     state_machine: SafeFixStateMachine,
     confirmed_fix_ids: Sequence[str] | None = None,
+    *,
+    semantic_confirmed_fix_ids: Sequence[str] | None = None,
 ) -> tuple[ResolvedFix, ...]:
-    """Approve immutable previews explicitly confirmed by their FIX IDs."""
+    """Approve immutable previews with separate semantic confirmation."""
     if confirmed_fix_ids is None:
         raise ValidationError(
             "approve_fixes requires explicit user-confirmed FIX IDs"
@@ -1080,7 +1137,6 @@ def approve_fixes(
         raise ValidationError("confirmed_fix_ids must not contain duplicates")
 
     selected = _select_receipts(previews, confirmed_fix_ids)
-    approved: list[ResolvedFix] = []
     for preview in selected:
         if not isinstance(preview, ResolvedFix):
             raise ValidationError("approve_fixes requires preview receipts")
@@ -1089,10 +1145,18 @@ def approve_fixes(
                 f"{preview.fix.id} must be PREVIEWED before approval"
             )
         _validate_receipt_integrity(preview)
+
+    semantic_ids = _semantic_confirmation_ids(
+        semantic_confirmed_fix_ids,
+        selected,
+    )
+    approved: list[ResolvedFix] = []
+    for preview in selected:
         approval = replace(
             preview,
             fix=transition_fix(preview.fix, "APPROVED", state_machine),
             payload_digest="",
+            semantic_confirmed=preview.fix.id in semantic_ids,
         )
         approved.append(
             replace(
@@ -1101,6 +1165,63 @@ def approve_fixes(
             )
         )
     return tuple(approved)
+
+
+def _semantic_confirmation_ids(
+    values: Sequence[str] | None,
+    selected: Sequence[ResolvedFix],
+) -> frozenset[str]:
+    if values is None:
+        provided: tuple[str, ...] = ()
+    else:
+        if isinstance(values, str):
+            raise ValidationError(
+                "semantic_confirmed_fix_ids must be a sequence of FIX IDs"
+            )
+        provided = tuple(values)
+        if any(not isinstance(value, str) for value in provided):
+            raise ValidationError(
+                "semantic_confirmed_fix_ids must be a sequence of FIX IDs"
+            )
+    if len(provided) != len(set(provided)):
+        raise ValidationError(
+            "semantic_confirmed_fix_ids must not contain duplicates"
+        )
+
+    selected_by_id = {receipt.fix.id: receipt for receipt in selected}
+    unknown = set(provided) - set(selected_by_id)
+    if unknown:
+        joined = ", ".join(sorted(unknown))
+        raise ValidationError(
+            "semantic confirmation must target selected FIX IDs: "
+            f"{joined}"
+        )
+    non_semantic = {
+        fix_id
+        for fix_id in provided
+        if selected_by_id[fix_id].fix.safety_class
+        not in _SEMANTIC_CONFIRMATION_SAFETY_CLASSES
+    }
+    if non_semantic:
+        joined = ", ".join(sorted(non_semantic))
+        raise ValidationError(
+            f"semantic confirmation is not applicable to: {joined}"
+        )
+
+    required = {
+        receipt.fix.id
+        for receipt in selected
+        if receipt.fix.safety_class
+        in _SEMANTIC_CONFIRMATION_SAFETY_CLASSES
+    }
+    missing = required - set(provided)
+    if missing:
+        joined = ", ".join(sorted(missing))
+        raise ValidationError(
+            "separate semantic confirmation is required for: "
+            f"{joined}"
+        )
+    return frozenset(provided)
 
 
 def apply_fixes(
@@ -1140,6 +1261,13 @@ def apply_fixes(
             raise InvalidTransitionError(
                 f"{fix.id} must be APPROVED before application"
             )
+        if (
+            fix.safety_class in _SEMANTIC_CONFIRMATION_SAFETY_CLASSES
+            and not receipt.semantic_confirmed
+        ):
+            raise ValidationError(
+                f"{fix.id} requires separate semantic confirmation"
+            )
 
     current_receipts = [
         receipt
@@ -1165,7 +1293,12 @@ def apply_fixes(
 
     for receipt in selected:
         fix = receipt.fix
-        if fix.eligibility != "SAFE":
+        is_semantic_confirmation = (
+            fix.safety_class in _SEMANTIC_CONFIRMATION_SAFETY_CLASSES
+            and fix.eligibility == "NEEDS_DECISION"
+            and receipt.semantic_confirmed
+        )
+        if fix.eligibility != "SAFE" and not is_semantic_confirmation:
             terminal[fix.id] = ("SKIPPED", "Fix is not eligible for safe application")
             continue
         if _finding_resolution(fix.finding_id, findings) != "OPEN":
@@ -1346,13 +1479,14 @@ def _source_contract_digest(source: SourceMaterial) -> str:
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
-def _paragraph_spans(source_text: str) -> tuple[tuple[int, int], ...]:
+def paragraph_spans(source_text: str) -> tuple[tuple[int, int], ...]:
+    """Return paragraphs separated only by empty LF-delimited lines."""
     spans: list[tuple[int, int]] = []
     paragraph_start: int | None = None
     offset = 0
 
-    for line in source_text.splitlines(keepends=True):
-        content = line[:-1] if line.endswith("\n") else line
+    lines = source_text.split("\n")
+    for index, content in enumerate(lines):
         if content == "":
             if paragraph_start is not None:
                 paragraph_end = offset
@@ -1362,7 +1496,9 @@ def _paragraph_spans(source_text: str) -> tuple[tuple[int, int], ...]:
                 paragraph_start = None
         elif paragraph_start is None:
             paragraph_start = offset
-        offset += len(line)
+        offset += len(content)
+        if index < len(lines) - 1:
+            offset += 1
 
     if paragraph_start is not None:
         paragraph_end = len(source_text)
@@ -1389,7 +1525,7 @@ def _resolve_locator_span(
     locator: ParagraphLocator,
     label: str,
 ) -> tuple[int, int]:
-    paragraphs = _paragraph_spans(source_text)
+    paragraphs = paragraph_spans(source_text)
     if locator.paragraph > len(paragraphs):
         raise StaleFixError(
             f"{label} paragraph {locator.paragraph} does not exist"
@@ -1524,6 +1660,7 @@ def _receipt_payload_digest(receipt: ResolvedFix) -> str:
         "end": receipt.end,
         "source_contract_digest": receipt.source_contract_digest,
         "protected_manifest_digest": receipt.protected_manifest_digest,
+        "semantic_confirmed": receipt.semantic_confirmed,
         "claim_span": (
             None
             if claim_span is None
@@ -1577,6 +1714,43 @@ def _validate_receipt_integrity(receipt: ResolvedFix) -> None:
     if not _SOURCE_VERSION_RE.fullmatch(receipt.source_contract_digest):
         raise ValidationError(
             f"{receipt.fix.id} source contract receipt is invalid"
+        )
+    is_semantic = (
+        receipt.fix.safety_class in _SEMANTIC_CONFIRMATION_SAFETY_CLASSES
+    )
+    if is_semantic and receipt.fix.eligibility != "NEEDS_DECISION":
+        raise ValidationError(
+            f"{receipt.fix.id} semantic receipt must remain NEEDS_DECISION"
+        )
+    if (
+        receipt.fix.safety_class in _DETERMINISTIC_SAFETY_CLASSES
+        and receipt.fix.eligibility != "SAFE"
+    ):
+        raise ValidationError(
+            f"{receipt.fix.id} deterministic receipt must remain SAFE"
+        )
+    if not isinstance(receipt.semantic_confirmed, bool):
+        raise ValidationError(
+            f"{receipt.fix.id} semantic confirmation receipt is invalid"
+        )
+    if receipt.semantic_confirmed and not is_semantic:
+        raise ValidationError(
+            f"{receipt.fix.id} cannot carry semantic confirmation"
+        )
+    if (
+        receipt.fix.status == "PREVIEWED"
+        and receipt.semantic_confirmed
+    ):
+        raise ValidationError(
+            f"{receipt.fix.id} cannot be semantically confirmed before approval"
+        )
+    if (
+        receipt.fix.status == "APPROVED"
+        and is_semantic
+        and not receipt.semantic_confirmed
+    ):
+        raise ValidationError(
+            f"{receipt.fix.id} requires separate semantic confirmation"
         )
 
 
@@ -1940,6 +2114,12 @@ def _validate_safety_class_change(
             raise UnsafeContentChangeError(
                 f"{fix.id} can weaken only a partially supported claim"
             )
+        supported_replacement = _finding_supported_replacement(finding)
+        if supported_replacement != fix.after:
+            raise UnsafeContentChangeError(
+                f"{fix.id} replacement is not the exact supported wording "
+                "declared by the linked finding"
+            )
     elif fix.safety_class == "REMOVE_UNSUPPORTED_PART":
         if support not in {
             "PARTIALLY_SUPPORTED_IN_PACKAGE",
@@ -1968,17 +2148,7 @@ def _validate_safety_class_change(
         _validate_unambiguous_language_change(fix)
 
     if fix.safety_class == "ADD_EXISTING_ATTRIBUTION":
-        source_tokens = set(_lexical_tokens(source_text))
-        added_tokens = (
-            set(_lexical_tokens(fix.after))
-            - set(_lexical_tokens(fix.before))
-        )
-        if not added_tokens.issubset(source_tokens):
-            values = ", ".join(sorted(added_tokens - source_tokens))
-            raise UnsafeContentChangeError(
-                f"{fix.id} attribution introduces source-absent words: "
-                f"{values}"
-            )
+        _validate_existing_attribution(source_text, fix)
 
 
 def _finding_claim_support(finding: object) -> str | None:
@@ -1987,6 +2157,15 @@ def _finding_claim_support(finding: object) -> str | None:
     support = finding.get("claim_support", finding.get("support"))
     if isinstance(support, str):
         return support
+    return None
+
+
+def _finding_supported_replacement(finding: object) -> str | None:
+    if not isinstance(finding, Mapping):
+        return None
+    value = finding.get("supported_replacement")
+    if isinstance(value, str):
+        return value
     return None
 
 
@@ -2000,11 +2179,70 @@ def _validate_unambiguous_language_change(fix: SafeFix) -> None:
     for before, after in zip(before_tokens, after_tokens):
         if before == after:
             continue
+        if _is_negation_flip(before, after):
+            raise UnsafeContentChangeError(
+                f"{fix.id} language fix changes negation"
+            )
         if _edit_distance(before, after, limit=2) <= 2:
             continue
         raise UnsafeContentChangeError(
             f"{fix.id} language fix changes meaning-bearing words"
         )
+
+
+def _is_negation_flip(left: str, right: str) -> bool:
+    return left == f"не{right}" or right == f"не{left}"
+
+
+def _validate_existing_attribution(source_text: str, fix: SafeFix) -> None:
+    before_tokens = _lexical_tokens(fix.before)
+    after_tokens = _lexical_tokens(fix.after)
+    added_runs = _added_token_runs(before_tokens, after_tokens)
+    if added_runs is None or len(added_runs) != 1:
+        raise UnsafeContentChangeError(
+            f"{fix.id} attribution must only add one contiguous wording"
+        )
+    source_tokens = _lexical_tokens(source_text)
+    if not _contains_contiguous_tokens(source_tokens, added_runs[0]):
+        raise UnsafeContentChangeError(
+            f"{fix.id} attribution wording is not a contiguous source fragment"
+        )
+
+
+def _added_token_runs(
+    before_tokens: Sequence[str],
+    after_tokens: Sequence[str],
+) -> tuple[tuple[str, ...], ...] | None:
+    before_index = 0
+    current: list[str] = []
+    runs: list[tuple[str, ...]] = []
+    for token in after_tokens:
+        if (
+            before_index < len(before_tokens)
+            and token == before_tokens[before_index]
+        ):
+            if current:
+                runs.append(tuple(current))
+                current = []
+            before_index += 1
+        else:
+            current.append(token)
+    if current:
+        runs.append(tuple(current))
+    if before_index != len(before_tokens) or not runs:
+        return None
+    return tuple(runs)
+
+
+def _contains_contiguous_tokens(
+    tokens: Sequence[str],
+    candidate: Sequence[str],
+) -> bool:
+    width = len(candidate)
+    return width > 0 and any(
+        tuple(tokens[index : index + width]) == tuple(candidate)
+        for index in range(len(tokens) - width + 1)
+    )
 
 
 def _mask_factual_atoms(text: str) -> str:
@@ -2572,6 +2810,7 @@ __all__ = [
     "calculate_source_version",
     "load_state_machine",
     "parse_fixes",
+    "paragraph_spans",
     "preview_fixes",
     "transition_fix",
 ]

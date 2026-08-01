@@ -26,6 +26,7 @@ from safe_fix_engine import (  # noqa: E402
     approve_fixes,
     calculate_source_version,
     load_state_machine,
+    paragraph_spans,
     parse_fixes,
     preview_fixes,
     transition_fix,
@@ -42,7 +43,14 @@ class SafeFixEngineTests(unittest.TestCase):
         cls.machine = load_state_machine(DEFAULT_STATE_MACHINE_PATH)
         cls.cases = json.loads(CASES_FIXTURE.read_text(encoding="utf-8"))
         cls.source = cls.cases["source_text"]
-        cls.findings = cls.cases["findings"]
+        cls.findings = dict(cls.cases["findings"])
+        for finding_id in ("F-01", "F-02"):
+            cls.findings[finding_id] = {
+                **cls.findings[finding_id],
+                "supported_replacement": (
+                    "Результат формируется за две минуты."
+                ),
+            }
         cls.fixes = parse_fixes(cls.cases["fixes"])
         cls.by_id = {fix.id: fix for fix in cls.fixes}
 
@@ -61,10 +69,28 @@ class SafeFixEngineTests(unittest.TestCase):
         return apply_fixes(*positional, **kwargs)
 
     def approve(self, previews):
+        semantic_classes = {
+            "LANGUAGE_UNAMBIGUOUS",
+            "ADD_EXISTING_ATTRIBUTION",
+            "WEAKEN_TO_SUPPORTED",
+        }
         return approve_fixes(
             previews,
             self.machine,
             [preview.fix.id for preview in previews],
+            semantic_confirmed_fix_ids=[
+                preview.fix.id
+                for preview in previews
+                if preview.fix.safety_class in semantic_classes
+            ],
+        )
+
+    def test_paragraph_contract_uses_only_empty_lf_lines(self):
+        text = "A\u2028\nB\u0085C\n\nD"
+
+        self.assertEqual(
+            paragraph_spans(text),
+            ((0, 6), (8, 9)),
         )
 
     def make_fix(
@@ -92,7 +118,16 @@ class SafeFixEngineTests(unittest.TestCase):
                     "before": before,
                     "after": after,
                     "safety_class": safety_class,
-                    "eligibility": "SAFE",
+                    "eligibility": (
+                        "NEEDS_DECISION"
+                        if safety_class
+                        in {
+                            "LANGUAGE_UNAMBIGUOUS",
+                            "ADD_EXISTING_ATTRIBUTION",
+                            "WEAKEN_TO_SUPPORTED",
+                        }
+                        else "SAFE"
+                    ),
                     "status": "PROPOSED",
                 }
             ]
@@ -695,6 +730,8 @@ class SafeFixEngineTests(unittest.TestCase):
         )
         approved = self.approve([previews[0]])
         self.assertEqual(approved[0].fix.status, "APPROVED")
+        self.assertEqual(approved[0].fix.eligibility, "NEEDS_DECISION")
+        self.assertTrue(approved[0].semantic_confirmed)
 
         with self.assertRaises(InvalidTransitionError):
             self.apply(
@@ -718,6 +755,7 @@ class SafeFixEngineTests(unittest.TestCase):
             previews,
             self.machine,
             ["FIX-02"],
+            semantic_confirmed_fix_ids=["FIX-02"],
         )
         self.assertEqual(
             [receipt.fix.id for receipt in approved],
@@ -732,6 +770,51 @@ class SafeFixEngineTests(unittest.TestCase):
             self.apply(
                 self.source,
                 [forged_status],
+                self.findings,
+                self.machine,
+            )
+
+    def test_semantic_approval_requires_separate_confirmation(self):
+        previews = self.preview(
+            self.source,
+            self.fixes,
+            self.findings,
+            self.machine,
+            ["FIX-01"],
+        )
+        self.assertEqual(previews[0].fix.eligibility, "NEEDS_DECISION")
+        self.assertFalse(previews[0].semantic_confirmed)
+
+        with self.assertRaisesRegex(
+            ValidationError,
+            "separate semantic confirmation",
+        ):
+            approve_fixes(
+                previews,
+                self.machine,
+                ["FIX-01"],
+            )
+
+        approved = approve_fixes(
+            previews,
+            self.machine,
+            ["FIX-01"],
+            semantic_confirmed_fix_ids=["FIX-01"],
+        )
+        self.assertTrue(approved[0].semantic_confirmed)
+        result = self.apply(
+            self.source,
+            approved,
+            self.findings,
+            self.machine,
+        )
+        self.assertEqual(result.outcomes[0].fix.status, "APPLIED")
+
+        tampered = replace(approved[0], semantic_confirmed=False)
+        with self.assertRaisesRegex(ValidationError, "payload changed"):
+            self.apply(
+                self.source,
+                [tampered],
                 self.findings,
                 self.machine,
             )
@@ -947,6 +1030,101 @@ class SafeFixEngineTests(unittest.TestCase):
                         {"F-99": "OPEN"},
                         self.machine,
                     )
+
+    def test_language_fix_cannot_reverse_meaning_with_negation(self):
+        source = "Решение выгодно клиенту."
+        fix = self.make_fix(
+            source,
+            "выгодно",
+            "невыгодно",
+        )
+        with self.assertRaisesRegex(
+            UnsafeContentChangeError,
+            "changes negation",
+        ):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": "OPEN"},
+                self.machine,
+            )
+
+    def test_attribution_must_exist_as_one_contiguous_source_fragment(self):
+        source = (
+            "По данным внутреннего отчёта сделан вывод.\n\n"
+            "По итогам встречи отчёт обновили.\n\n"
+            "Результат подтверждён."
+        )
+        fix = self.make_fix(
+            source,
+            "Результат подтверждён.",
+            "По данным отчёта результат подтверждён.",
+            safety_class="ADD_EXISTING_ATTRIBUTION",
+            paragraph=3,
+        )
+        with self.assertRaisesRegex(
+            UnsafeContentChangeError,
+            "not a contiguous source fragment",
+        ):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": "OPEN"},
+                self.machine,
+            )
+
+    def test_exact_existing_attribution_still_reaches_editor_preview(self):
+        source = (
+            "По данным отчёта сделан вывод.\n\n"
+            "Результат подтверждён."
+        )
+        fix = self.make_fix(
+            source,
+            "Результат подтверждён.",
+            "По данным отчёта результат подтверждён.",
+            safety_class="ADD_EXISTING_ATTRIBUTION",
+            paragraph=2,
+        )
+        previews = self.preview(
+            source,
+            [fix],
+            {"F-99": "OPEN"},
+            self.machine,
+        )
+        self.assertEqual(previews[0].fix.eligibility, "NEEDS_DECISION")
+        self.assertFalse(previews[0].semantic_confirmed)
+
+    def test_weakening_requires_exact_supported_replacement(self):
+        source = "Результат вырос благодаря сервису."
+        fix = self.make_fix(
+            source,
+            source,
+            "Сервис мог повлиять на результат.",
+            safety_class="WEAKEN_TO_SUPPORTED",
+        )
+        finding = {
+            "resolution": "OPEN",
+            "claim_support": "PARTIALLY_SUPPORTED_IN_PACKAGE",
+        }
+        with self.assertRaisesRegex(
+            UnsafeContentChangeError,
+            "exact supported wording",
+        ):
+            self.preview(
+                source,
+                [fix],
+                {"F-99": finding},
+                self.machine,
+            )
+
+        finding["supported_replacement"] = fix.after
+        previews = self.preview(
+            source,
+            [fix],
+            {"F-99": finding},
+            self.machine,
+        )
+        self.assertEqual(previews[0].fix.eligibility, "NEEDS_DECISION")
 
     def test_sign_fraction_month_and_quarter_changes_are_not_safe(self):
         cases = [
