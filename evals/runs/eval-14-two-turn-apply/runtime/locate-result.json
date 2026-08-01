@@ -1,0 +1,19 @@
+{
+  "before": "В пилоте  сервис",
+  "matches": [
+    {
+      "binding_digest": "sha256:78d19deca69ac5d63462f9f1a65edc0c1ed8a7908e449f5cc35b45e7a2db4c42",
+      "candidate_id": "LOC-01",
+      "context_after": " обработал 120 заявок. Показатель рассчитан по ж",
+      "context_before": "",
+      "exact": "В пилоте  сервис",
+      "locator": {
+        "exact": "В пилоте  сервис",
+        "occurrence": 1,
+        "paragraph": 4
+      }
+    }
+  ],
+  "schema_version": "1.1.2",
+  "source_version": "sha256:39f819aa8226b1f8bada4306f5b8fd6f1bf62be604048da9f5d1e0e04d65ca4c"
+}

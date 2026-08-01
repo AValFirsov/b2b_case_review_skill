@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -25,6 +26,7 @@ class SafeFixCliTests(unittest.TestCase):
         input_path=None,
         output_path=None,
         env_overrides=None,
+        cwd=None,
     ):
         args = [sys.executable, str(CLI), command]
         if input_path is not None:
@@ -39,7 +41,7 @@ class SafeFixCliTests(unittest.TestCase):
             environment.update(env_overrides)
         return subprocess.run(
             args,
-            cwd=ROOT,
+            cwd=ROOT if cwd is None else cwd,
             input=raw_input,
             text=True,
             capture_output=True,
@@ -68,16 +70,36 @@ class SafeFixCliTests(unittest.TestCase):
             )
         )
 
+    def bind_fix(self, snapshot, record):
+        located = self.parse_success(
+            self.run_cli(
+                "locate",
+                {
+                    "source_snapshot": snapshot,
+                    "before": record["before"],
+                },
+            )
+        )
+        selected = next(
+            match
+            for match in located["matches"]
+            if match["locator"] == record["locator"]
+        )
+        return {
+            **record,
+            "locate_candidate_id": selected["candidate_id"],
+            "locate_binding_digest": selected["binding_digest"],
+        }
+
     def workflow_records(self, snapshot):
-        before = " без сбоев"
+        before = "  "
         findings = {
             "F-01": {
                 "resolution": "OPEN",
-                "claim_support": "PARTIALLY_SUPPORTED_IN_PACKAGE",
             }
         }
         fixes = [
-            {
+            self.bind_fix(snapshot, {
                 "id": "FIX-01",
                 "finding_id": "F-01",
                 "source_version": snapshot["source_version"],
@@ -87,17 +109,17 @@ class SafeFixCliTests(unittest.TestCase):
                     "occurrence": 1,
                 },
                 "before": before,
-                "after": "",
-                "safety_class": "REMOVE_UNSUPPORTED_PART",
+                "after": " ",
+                "safety_class": "TYPOGRAPHY_ONLY",
                 "eligibility": "SAFE",
                 "status": "PROPOSED",
-            }
+            })
         ]
         return findings, fixes
 
     def approved_workflow(
         self,
-        text="Контекст.\n\nСервис работает без сбоев.",
+        text="Контекст.\n\nСервис  работает.",
     ):
         snapshot = self.make_snapshot(text)
         findings, fixes = self.workflow_records(snapshot)
@@ -129,7 +151,7 @@ class SafeFixCliTests(unittest.TestCase):
             "Первый.\r\n\r\nВторая\nстрока.\r\n"
         )
 
-        self.assertEqual(result["schema_version"], "1.1.1")
+        self.assertEqual(result["schema_version"], "1.1.2")
         self.assertEqual(result["input_type"], "TEXT")
         self.assertEqual(result["extraction_basis"], "USER_TEXT")
         self.assertEqual(result["index_unit"], "UNICODE_CODE_POINT")
@@ -202,6 +224,495 @@ class SafeFixCliTests(unittest.TestCase):
             snapshot["protected_spans"],
             [{"start": 6, "end": 10, "kind": "CONFIRMED_BRAND"}],
         )
+
+    def test_locate_returns_every_canonical_match_with_bound_context(self):
+        snapshot = self.make_snapshot(
+            "😀 начало цель и цель конец.\n\nцель."
+        )
+
+        located = self.parse_success(
+            self.run_cli(
+                "locate",
+                {"source_snapshot": snapshot, "before": "цель"},
+            )
+        )
+
+        self.assertEqual(
+            set(located),
+            {"schema_version", "source_version", "before", "matches"},
+        )
+        self.assertEqual(located["schema_version"], snapshot["schema_version"])
+        self.assertEqual(located["source_version"], snapshot["source_version"])
+        self.assertEqual(located["before"], "цель")
+        self.assertEqual(
+            [match["candidate_id"] for match in located["matches"]],
+            ["LOC-01", "LOC-02", "LOC-03"],
+        )
+        self.assertEqual(
+            [match["locator"] for match in located["matches"]],
+            [
+                {"paragraph": 1, "exact": "цель", "occurrence": 1},
+                {"paragraph": 1, "exact": "цель", "occurrence": 2},
+                {"paragraph": 2, "exact": "цель", "occurrence": 1},
+            ],
+        )
+        self.assertEqual(
+            [
+                (
+                    match["context_before"],
+                    match["exact"],
+                    match["context_after"],
+                )
+                for match in located["matches"]
+            ],
+            [
+                ("😀 начало ", "цель", " и цель конец."),
+                ("😀 начало цель и ", "цель", " конец."),
+                ("", "цель", "."),
+            ],
+        )
+        for match in located["matches"]:
+            binding_payload = {
+                "source_version": snapshot["source_version"],
+                "candidate_id": match["candidate_id"],
+                "locator": match["locator"],
+                "context_before": match["context_before"],
+                "context_after": match["context_after"],
+            }
+            encoded = json.dumps(
+                binding_payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            self.assertEqual(
+                match["binding_digest"],
+                f"sha256:{hashlib.sha256(encoded).hexdigest()}",
+            )
+            self.assertNotIn("start", match)
+            self.assertNotIn("end", match)
+
+    def test_locate_includes_overlapping_occurrences(self):
+        snapshot = self.make_snapshot("ааа")
+
+        located = self.parse_success(
+            self.run_cli(
+                "locate",
+                {"source_snapshot": snapshot, "before": "аа"},
+            )
+        )
+
+        self.assertEqual(len(located["matches"]), 2)
+        self.assertEqual(
+            [match["locator"]["occurrence"] for match in located["matches"]],
+            [1, 2],
+        )
+        self.assertEqual(located["matches"][0]["context_after"], "а")
+        self.assertEqual(located["matches"][1]["context_before"], "а")
+
+    def test_locate_context_uses_unicode_code_points(self):
+        snapshot = self.make_snapshot("😀" * 60 + "цель" + "я" * 60)
+
+        match = self.parse_success(
+            self.run_cli(
+                "locate",
+                {"source_snapshot": snapshot, "before": "цель"},
+            )
+        )["matches"][0]
+
+        self.assertEqual(match["context_before"], "😀" * 48)
+        self.assertEqual(match["context_after"], "я" * 48)
+
+    def test_locate_rejects_empty_before_and_unknown_fields(self):
+        snapshot = self.make_snapshot("Текст.")
+
+        for payload, expected_message in (
+            (
+                {"source_snapshot": snapshot, "before": ""},
+                "non-empty",
+            ),
+            (
+                {
+                    "source_snapshot": snapshot,
+                    "before": "Текст",
+                    "future_field": True,
+                },
+                "unknown fields",
+            ),
+        ):
+            with self.subTest(expected_message=expected_message):
+                error = self.parse_error(self.run_cli("locate", payload))
+                self.assertEqual(error["error"]["code"], "INVALID_INPUT")
+                self.assertIn(expected_message, error["error"]["message"])
+
+    def test_locate_returns_empty_matches_and_runs_from_unrelated_cwd(self):
+        snapshot = self.make_snapshot("Текст без совпадений.")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            located = self.parse_success(
+                self.run_cli(
+                    "locate",
+                    {"source_snapshot": snapshot, "before": "нет"},
+                    cwd=temp_dir,
+                )
+            )
+
+        self.assertEqual(located["matches"], [])
+
+    def test_preview_binds_cli_display_context_for_selected_occurrence(self):
+        text = "Первый  показатель. Второй  показатель."
+        snapshot = self.make_snapshot(text)
+        located = self.parse_success(
+            self.run_cli(
+                "locate",
+                {"source_snapshot": snapshot, "before": "  "},
+            )
+        )
+        selected = located["matches"][1]
+        preview = self.parse_success(
+            self.run_cli(
+                "preview",
+                {
+                    "source_snapshot": snapshot,
+                    "findings": {"F-01": {"resolution": "OPEN"}},
+                    "fixes": [
+                        self.bind_fix(snapshot, {
+                            "id": "FIX-01",
+                            "finding_id": "F-01",
+                            "source_version": snapshot["source_version"],
+                            "locator": selected["locator"],
+                            "locate_candidate_id": selected["candidate_id"],
+                            "locate_binding_digest": selected["binding_digest"],
+                            "before": "  ",
+                            "after": " ",
+                            "safety_class": "TYPOGRAPHY_ONLY",
+                            "eligibility": "SAFE",
+                            "status": "PROPOSED",
+                        })
+                    ],
+                    "requested_fix_ids": ["FIX-01"],
+                },
+            )
+        )
+
+        context = preview["previews"][0]["display_context"]
+        self.assertEqual(context["candidate_id"], selected["candidate_id"])
+        self.assertEqual(context["context_before"], selected["context_before"])
+        self.assertEqual(context["exact"], selected["exact"])
+        self.assertEqual(context["context_after"], selected["context_after"])
+        self.assertEqual(context["paragraph_lead"], text[:48])
+        self.assertNotIn("paragraph", context)
+        self.assertNotIn("start", context)
+        self.assertNotIn("end", context)
+
+        tampered = deepcopy(preview)
+        original_context = tampered["previews"][0]["display_context"][
+            "context_before"
+        ]
+        tampered["previews"][0]["display_context"][
+            "context_before"
+        ] = "X" + original_context[1:]
+        tampered.update(
+            {
+                "confirmed_fix_ids": ["FIX-01"],
+                "semantic_confirmed_fix_ids": [],
+            }
+        )
+        error = self.parse_error(self.run_cli("approve", tampered))
+        self.assertIn("payload changed", error["error"]["message"])
+
+    def test_preview_requires_exact_locate_binding_for_identical_contexts(self):
+        text = "Повтор  текста.\n\nПовтор  текста."
+        snapshot = self.make_snapshot(text)
+        located = self.parse_success(
+            self.run_cli(
+                "locate",
+                {"source_snapshot": snapshot, "before": "  "},
+            )
+        )
+        self.assertEqual(
+            [match["candidate_id"] for match in located["matches"]],
+            ["LOC-01", "LOC-02"],
+        )
+        self.assertEqual(
+            located["matches"][0]["context_before"],
+            located["matches"][1]["context_before"],
+        )
+        selected = located["matches"][1]
+        base_fix = {
+            "id": "FIX-01",
+            "finding_id": "F-01",
+            "source_version": snapshot["source_version"],
+            "locator": selected["locator"],
+            "locate_candidate_id": selected["candidate_id"],
+            "locate_binding_digest": selected["binding_digest"],
+            "before": "  ",
+            "after": " ",
+            "safety_class": "TYPOGRAPHY_ONLY",
+            "eligibility": "SAFE",
+            "status": "PROPOSED",
+        }
+        preview = self.parse_success(
+            self.run_cli(
+                "preview",
+                {
+                    "source_snapshot": snapshot,
+                    "findings": {"F-01": {"resolution": "OPEN"}},
+                    "fixes": [base_fix],
+                },
+            )
+        )
+        self.assertEqual(
+            preview["previews"][0]["display_context"]["candidate_id"],
+            "LOC-02",
+        )
+
+        missing_binding = deepcopy(base_fix)
+        missing_binding.pop("locate_binding_digest")
+        error = self.parse_error(
+            self.run_cli(
+                "preview",
+                {
+                    "source_snapshot": snapshot,
+                    "findings": {"F-01": {"resolution": "OPEN"}},
+                    "fixes": [missing_binding],
+                },
+            )
+        )
+        self.assertIn("locate_binding_digest", error["error"]["message"])
+
+        wrong_binding = deepcopy(base_fix)
+        wrong_binding["locate_binding_digest"] = located["matches"][0][
+            "binding_digest"
+        ]
+        error = self.parse_error(
+            self.run_cli(
+                "preview",
+                {
+                    "source_snapshot": snapshot,
+                    "findings": {"F-01": {"resolution": "OPEN"}},
+                    "fixes": [wrong_binding],
+                },
+            )
+        )
+        self.assertIn("binding does not match", error["error"]["message"])
+
+        legacy_locator = deepcopy(base_fix)
+        legacy_locator["locator"] = "paragraph-2"
+        error = self.parse_error(
+            self.run_cli(
+                "preview",
+                {
+                    "source_snapshot": snapshot,
+                    "findings": {"F-01": {"resolution": "OPEN"}},
+                    "fixes": [legacy_locator],
+                },
+            )
+        )
+        self.assertIn("object from locate", error["error"]["message"])
+
+        missing_occurrence = deepcopy(base_fix)
+        missing_occurrence["locator"].pop("occurrence")
+        error = self.parse_error(
+            self.run_cli(
+                "preview",
+                {
+                    "source_snapshot": snapshot,
+                    "findings": {"F-01": {"resolution": "OPEN"}},
+                    "fixes": [missing_occurrence],
+                },
+            )
+        )
+        self.assertEqual(error["error"]["code"], "VALIDATION_ERROR")
+        self.assertIn("occurrence", error["error"]["message"])
+
+    def test_cli_requires_semantic_confirmation_for_part_removal(self):
+        snapshot = self.make_snapshot("Сервис не работает")
+        fix = self.bind_fix(
+            snapshot,
+            {
+                "id": "FIX-01",
+                "finding_id": "F-01",
+                "source_version": snapshot["source_version"],
+                "locator": {
+                    "paragraph": 1,
+                    "exact": "Сервис не работает",
+                    "occurrence": 1,
+                },
+                "before": "Сервис не работает",
+                "after": "Сервис работает",
+                "safety_class": "REMOVE_UNSUPPORTED_PART",
+                "eligibility": "SAFE",
+                "status": "PROPOSED",
+            },
+        )
+        preview = self.parse_success(
+            self.run_cli(
+                "preview",
+                {
+                    "source_snapshot": snapshot,
+                    "findings": {
+                        "F-01": {
+                            "resolution": "OPEN",
+                            "claim_support": "PARTIALLY_SUPPORTED_IN_PACKAGE",
+                            "claim_span": {
+                                "scope": "SUBCLAIM",
+                                "locator": {
+                                    "paragraph": 1,
+                                    "exact": "не ",
+                                    "occurrence": 1,
+                                },
+                            },
+                        }
+                    },
+                    "fixes": [fix],
+                },
+            )
+        )
+        self.assertEqual(
+            preview["previews"][0]["fix"]["eligibility"],
+            "NEEDS_DECISION",
+        )
+        error = self.parse_error(
+            self.run_cli(
+                "approve",
+                {
+                    **preview,
+                    "confirmed_fix_ids": ["FIX-01"],
+                    "semantic_confirmed_fix_ids": [],
+                },
+            )
+        )
+        self.assertIn("semantic confirmation", error["error"]["message"])
+
+    def test_cli_rejects_false_complete_claim_boundary(self):
+        text = "Сервис не работает"
+        snapshot = self.make_snapshot(text)
+        fix = self.bind_fix(
+            snapshot,
+            {
+                "id": "FIX-01",
+                "finding_id": "F-01",
+                "source_version": snapshot["source_version"],
+                "locator": {
+                    "paragraph": 1,
+                    "exact": "не ",
+                    "occurrence": 1,
+                },
+                "before": "не ",
+                "after": "",
+                "safety_class": "REMOVE_UNSUPPORTED_CLAIM",
+                "eligibility": "SAFE",
+                "status": "PROPOSED",
+            },
+        )
+        error = self.parse_error(
+            self.run_cli(
+                "preview",
+                {
+                    "source_snapshot": snapshot,
+                    "findings": {
+                        "F-01": {
+                            "resolution": "OPEN",
+                            "claim_support": "NOT_SUPPORTED_IN_PACKAGE",
+                            "claim_span": {
+                                "scope": "CLAIM",
+                                "locator": {
+                                    "paragraph": 1,
+                                    "exact": "не ",
+                                    "occurrence": 1,
+                                },
+                            },
+                        }
+                    },
+                    "fixes": [fix],
+                },
+            )
+        )
+        self.assertEqual(
+            error["error"]["code"],
+            "UNSAFE_CONTENT_CHANGE_ERROR",
+        )
+        self.assertIn("complete paragraph", error["error"]["message"])
+
+    def test_cli_rejects_punctuation_move(self):
+        text = "Казнить, нельзя помиловать."
+        snapshot = self.make_snapshot(text)
+        fix = self.bind_fix(
+            snapshot,
+            {
+                "id": "FIX-01",
+                "finding_id": "F-01",
+                "source_version": snapshot["source_version"],
+                "locator": {
+                    "paragraph": 1,
+                    "exact": text,
+                    "occurrence": 1,
+                },
+                "before": text,
+                "after": "Казнить нельзя, помиловать.",
+                "safety_class": "TYPOGRAPHY_ONLY",
+                "eligibility": "SAFE",
+                "status": "PROPOSED",
+            },
+        )
+        error = self.parse_error(
+            self.run_cli(
+                "preview",
+                {
+                    "source_snapshot": snapshot,
+                    "findings": {"F-01": {"resolution": "OPEN"}},
+                    "fixes": [fix],
+                },
+            )
+        )
+        self.assertEqual(
+            error["error"]["code"],
+            "UNSAFE_CONTENT_CHANGE_ERROR",
+        )
+
+    def test_cli_rejects_typography_atom_and_dash_bypasses(self):
+        cases = [
+            ("Баланс – 20 рублей.", "Баланс –20 рублей."),
+            ("Баланс – 20 рублей.", "Баланс -20 рублей."),
+            ("У нас одна команда.", "У нас первая команда."),
+            ("Это один вариант.", "Это первый вариант."),
+        ]
+        for before, after in cases:
+            with self.subTest(before=before, after=after):
+                snapshot = self.make_snapshot(before)
+                fix = self.bind_fix(
+                    snapshot,
+                    {
+                        "id": "FIX-01",
+                        "finding_id": "F-01",
+                        "source_version": snapshot["source_version"],
+                        "locator": {
+                            "paragraph": 1,
+                            "exact": before,
+                            "occurrence": 1,
+                        },
+                        "before": before,
+                        "after": after,
+                        "safety_class": "TYPOGRAPHY_ONLY",
+                        "eligibility": "SAFE",
+                        "status": "PROPOSED",
+                    },
+                )
+                error = self.parse_error(
+                    self.run_cli(
+                        "preview",
+                        {
+                            "source_snapshot": snapshot,
+                            "findings": {"F-01": {"resolution": "OPEN"}},
+                            "fixes": [fix],
+                        },
+                    )
+                )
+                self.assertEqual(
+                    error["error"]["code"],
+                    "UNSAFE_CONTENT_CHANGE_ERROR",
+                )
 
     def test_snapshot_declares_code_point_offsets_for_astral_text(self):
         snapshot = self.parse_success(
@@ -308,7 +819,7 @@ class SafeFixCliTests(unittest.TestCase):
         _, findings, _, _, approval = self.approved_workflow()
         changed_snapshot = self.make_snapshot(
             "Контекст изменён.\n\n"
-            "Сервис работает без сбоев."
+            "Сервис  работает."
         )
         stale_request = {
             **approval,
@@ -354,7 +865,7 @@ class SafeFixCliTests(unittest.TestCase):
 
     def test_approve_rejects_unconfirmed_fix_id(self):
         snapshot = self.make_snapshot(
-            "Контекст.\n\nСервис работает без сбоев."
+            "Контекст.\n\nСервис  работает."
         )
         findings, fixes = self.workflow_records(snapshot)
         preview = self.parse_success(
@@ -384,7 +895,7 @@ class SafeFixCliTests(unittest.TestCase):
 
     def test_deterministic_approve_does_not_require_semantic_field(self):
         snapshot = self.make_snapshot(
-            "Контекст.\n\nСервис работает без сбоев."
+            "Контекст.\n\nСервис  работает."
         )
         findings, fixes = self.workflow_records(snapshot)
         preview = self.parse_success(
@@ -416,7 +927,7 @@ class SafeFixCliTests(unittest.TestCase):
 
     def test_approve_rejects_unknown_receipt_fields_instead_of_dropping_them(self):
         snapshot = self.make_snapshot(
-            "Контекст.\n\nСервис работает без сбоев."
+            "Контекст.\n\nСервис  работает."
         )
         findings, fixes = self.workflow_records(snapshot)
         preview = self.parse_success(
@@ -469,7 +980,7 @@ class SafeFixCliTests(unittest.TestCase):
                     "source_snapshot": snapshot,
                     "findings": findings,
                     "fixes": [
-                        {
+                        self.bind_fix(snapshot, {
                             "id": "FIX-02",
                             "finding_id": "F-02",
                             "source_version": snapshot["source_version"],
@@ -483,7 +994,7 @@ class SafeFixCliTests(unittest.TestCase):
                             "safety_class": "LANGUAGE_UNAMBIGUOUS",
                             "eligibility": "SAFE",
                             "status": "PROPOSED",
-                        }
+                        })
                     ],
                 },
             )
@@ -543,7 +1054,7 @@ class SafeFixCliTests(unittest.TestCase):
             "F-03": {"resolution": "OPEN"},
         }
         fixes = [
-            {
+            self.bind_fix(snapshot, {
                 "id": fix_id,
                 "finding_id": finding_id,
                 "source_version": snapshot["source_version"],
@@ -557,7 +1068,7 @@ class SafeFixCliTests(unittest.TestCase):
                 "safety_class": "LANGUAGE_UNAMBIGUOUS",
                 "eligibility": "NEEDS_DECISION",
                 "status": "PROPOSED",
-            }
+            })
             for fix_id, finding_id, before, after in (
                 ("FIX-02", "F-02", "сервиз", "сервис"),
                 ("FIX-03", "F-03", "проэкт", "проект"),
@@ -612,9 +1123,58 @@ class SafeFixCliTests(unittest.TestCase):
             self.run_cli("snapshot", raw_input='{"input_type":')
         )
 
-        self.assertEqual(error["schema_version"], "1.1.1")
+        self.assertEqual(error["schema_version"], "1.1.2")
         self.assertEqual(error["error"]["code"], "INVALID_JSON")
         self.assertIn("line 1", error["error"]["message"])
+
+    def test_deeply_nested_json_is_a_structured_error(self):
+        raw_input = "[" * 1200 + "0" + "]" * 1200
+        error = self.parse_error(
+            self.run_cli("snapshot", raw_input=raw_input)
+        )
+        self.assertEqual(error["error"]["code"], "INVALID_JSON")
+        self.assertIn("nesting is too deep", error["error"]["message"])
+
+    def test_claim_span_and_locator_reject_unknown_fields(self):
+        snapshot = self.make_snapshot("Текст.")
+        for claim_span in (
+            {
+                "scope": "CLAIM",
+                "locator": {
+                    "paragraph": 1,
+                    "exact": "Текст.",
+                    "occurrence": 1,
+                },
+                "future_field": True,
+            },
+            {
+                "scope": "CLAIM",
+                "locator": {
+                    "paragraph": 1,
+                    "exact": "Текст.",
+                    "occurrence": 1,
+                    "future_field": True,
+                },
+            },
+        ):
+            with self.subTest(claim_span=claim_span):
+                error = self.parse_error(
+                    self.run_cli(
+                        "preview",
+                        {
+                            "source_snapshot": snapshot,
+                            "findings": {
+                                "F-01": {
+                                    "resolution": "OPEN",
+                                    "claim_span": claim_span,
+                                }
+                            },
+                            "fixes": [],
+                        },
+                    )
+                )
+                self.assertEqual(error["error"]["code"], "INVALID_INPUT")
+                self.assertIn("future_field", error["error"]["message"])
 
     def test_stdio_is_utf8_even_when_python_text_encoding_is_ascii(self):
         result = self.run_cli(

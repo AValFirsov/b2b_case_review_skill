@@ -12,11 +12,27 @@
     },
     "F-03": {
       "resolution": "OPEN",
-      "claim_support": "PARTIALLY_SUPPORTED_IN_PACKAGE"
+      "claim_support": "PARTIALLY_SUPPORTED_IN_PACKAGE",
+      "claim_span": {
+        "scope": "SUBCLAIM",
+        "locator": {
+          "paragraph": 3,
+          "exact": " без сбоев",
+          "occurrence": 1
+        }
+      }
     },
     "F-04": {
       "resolution": "OPEN",
-      "claim_support": "PARTIALLY_SUPPORTED_IN_PACKAGE"
+      "claim_support": "PARTIALLY_SUPPORTED_IN_PACKAGE",
+      "claim_span": {
+        "scope": "SUBCLAIM",
+        "locator": {
+          "paragraph": 3,
+          "exact": " без сбоев",
+          "occurrence": 1
+        }
+      }
     },
     "F-05": "OPEN",
     "F-06": "RESOLVED"
@@ -31,6 +47,8 @@
         "exact": "Время сократилось до двух минут.",
         "occurrence": 1
       },
+      "locate_candidate_id": "LOC-01",
+      "locate_binding_digest": "sha256:507025e93afcadd9d3700b94f53a3dbe4c29ad49ca7e0be266bba19484f096c1",
       "before": "Время сократилось до двух минут.",
       "after": "Результат формируется за две минуты.",
       "safety_class": "WEAKEN_TO_SUPPORTED",
@@ -46,6 +64,8 @@
         "exact": "Время сократилось до двух минут.",
         "occurrence": 2
       },
+      "locate_candidate_id": "LOC-02",
+      "locate_binding_digest": "sha256:9842c4d404eba370246275749afbf7327a2c8015f4898cfc63ff947e064623c5",
       "before": "Время сократилось до двух минут.",
       "after": "Результат формируется за две минуты.",
       "safety_class": "WEAKEN_TO_SUPPORTED",
@@ -56,7 +76,13 @@
       "id": "FIX-03",
       "finding_id": "F-03",
       "source_version": "sha256:4dbe53997198a73269cb030c1ef4d1992a9047a8c10fbce003889226aecc2776",
-      "locator": "paragraph-3",
+      "locator": {
+        "paragraph": 3,
+        "exact": " без сбоев",
+        "occurrence": 1
+      },
+      "locate_candidate_id": "LOC-01",
+      "locate_binding_digest": "sha256:072d3a3739bec98bb5c7f03b97a9122594e39dfc4eae4306dd66ca9088ce03b5",
       "before": " без сбоев",
       "after": "",
       "safety_class": "REMOVE_UNSUPPORTED_PART",
@@ -69,8 +95,11 @@
       "source_version": "sha256:4dbe53997198a73269cb030c1ef4d1992a9047a8c10fbce003889226aecc2776",
       "locator": {
         "paragraph": 2,
-        "exact": "Время сократилось до двух минут."
+        "exact": "Время сократилось до двух минут.",
+        "occurrence": 1
       },
+      "locate_candidate_id": "LOC-01",
+      "locate_binding_digest": "sha256:507025e93afcadd9d3700b94f53a3dbe4c29ad49ca7e0be266bba19484f096c1",
       "before": "Время сократилось до двух минут.",
       "after": "Результат формируется за две минуты.",
       "safety_class": "WEAKEN_TO_SUPPORTED",
@@ -86,6 +115,8 @@
         "exact": "Сервис обслужил 150 тысяч посетителей без сбоев.",
         "occurrence": 1
       },
+      "locate_candidate_id": "LOC-01",
+      "locate_binding_digest": "sha256:3d8ec4356db7995fc650d85d523eb4c985126fa075ebe1b5dd05bae7c373bba6",
       "before": "Сервис обслужил 150 тысяч посетителей без сбоев.",
       "after": "Сервис обслужил 150 тысяч посетителей.",
       "safety_class": "REMOVE_UNSUPPORTED_PART",
@@ -101,6 +132,8 @@
         "exact": "150 тысяч посетителей",
         "occurrence": 1
       },
+      "locate_candidate_id": "LOC-01",
+      "locate_binding_digest": "sha256:64088b002b1b181312c14cb51f963d1894af7f8f7769aeb9a2f197d662df3ff8",
       "before": "150 тысяч посетителей",
       "after": "150 тыс. посетителей",
       "safety_class": "LANGUAGE_UNAMBIGUOUS",
@@ -116,6 +149,8 @@
         "exact": "Финальный",
         "occurrence": 1
       },
+      "locate_candidate_id": "LOC-01",
+      "locate_binding_digest": "sha256:9d9c2abee7578e401becffa52f29e1cac1964e94df76584b3baeba7a6691fbc3",
       "before": "Финальный",
       "after": "Заключительный",
       "safety_class": "LANGUAGE_UNAMBIGUOUS",
@@ -131,6 +166,8 @@
         "exact": "Финальный",
         "occurrence": 1
       },
+      "locate_candidate_id": "LOC-01",
+      "locate_binding_digest": "sha256:9d9c2abee7578e401becffa52f29e1cac1964e94df76584b3baeba7a6691fbc3",
       "before": "Финальный",
       "after": "Заключительный",
       "safety_class": "LANGUAGE_UNAMBIGUOUS",

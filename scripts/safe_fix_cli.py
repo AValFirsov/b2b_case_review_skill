@@ -15,6 +15,7 @@ from pathlib import Path
 
 from safe_fix_engine import (
     ApplyResult,
+    DisplayContext,
     ParagraphLocator,
     ProtectedSpan,
     ResolvedClaimSpan,
@@ -26,13 +27,14 @@ from safe_fix_engine import (
     approve_fixes,
     calculate_source_version,
     load_state_machine,
+    locate_candidates,
     paragraph_spans,
     parse_fixes,
     preview_fixes,
 )
 
 
-SCHEMA_VERSION = "1.1.1"
+SCHEMA_VERSION = "1.1.2"
 SUPPORTED_INPUT_TYPE = "TEXT"
 SUPPORTED_EXTRACTION_BASIS = "USER_TEXT"
 INDEX_UNIT = "UNICODE_CODE_POINT"
@@ -234,6 +236,32 @@ def _parse_findings(value: object) -> dict[str, object]:
     findings = _require_object(value, "findings")
     if any(not isinstance(key, str) for key in findings):
         raise CliError("findings keys must be strings")
+    for finding_id, finding in findings.items():
+        if not isinstance(finding, Mapping):
+            continue
+        claim_span = finding.get("claim_span")
+        if claim_span is None:
+            continue
+        span_record = _require_object(
+            claim_span,
+            f"findings.{finding_id}.claim_span",
+        )
+        unknown_span_fields = set(span_record) - {"scope", "locator"}
+        if unknown_span_fields:
+            joined = ", ".join(sorted(unknown_span_fields))
+            raise CliError(
+                f"findings.{finding_id}.claim_span has unknown fields: "
+                f"{joined}"
+            )
+        locator = _require_object(
+            span_record.get("locator"),
+            f"findings.{finding_id}.claim_span.locator",
+        )
+        _reject_unknown_fields(
+            locator,
+            ParagraphLocator,
+            f"findings.{finding_id}.claim_span.locator",
+        )
     return dict(findings)
 
 
@@ -252,8 +280,9 @@ def _reject_unknown_fields(
 def _validate_fix_record(record: Mapping[str, object], label: str) -> None:
     _reject_unknown_fields(record, SafeFix, label)
     locator = record.get("locator")
-    if isinstance(locator, Mapping):
-        _reject_unknown_fields(locator, ParagraphLocator, f"{label}.locator")
+    if not isinstance(locator, Mapping):
+        raise CliError(f"{label}.locator must be an object from locate")
+    _reject_unknown_fields(locator, ParagraphLocator, f"{label}.locator")
 
 
 def _parse_fix_records(value: object) -> tuple[SafeFix, ...]:
@@ -294,6 +323,28 @@ def _claim_span_from_mapping(value: object) -> ResolvedClaimSpan | None:
         raise CliError(f"invalid receipt.claim_span: {exc}") from exc
 
 
+def _display_context_from_mapping(value: object) -> DisplayContext | None:
+    if value is None:
+        return None
+    record = _require_object(value, "receipt.display_context")
+    _reject_unknown_fields(record, DisplayContext, "receipt.display_context")
+    for field_name in (
+        "candidate_id",
+        "paragraph_lead",
+        "context_before",
+        "exact",
+        "context_after",
+    ):
+        if not isinstance(record.get(field_name), str):
+            raise CliError(
+                f"receipt.display_context.{field_name} must be a string"
+            )
+    try:
+        return DisplayContext(**dict(record))
+    except TypeError as exc:
+        raise CliError(f"invalid receipt.display_context: {exc}") from exc
+
+
 def _receipt_from_mapping(value: object, label: str) -> ResolvedFix:
     record = _require_object(value, label)
     receipt_fields = tuple(fields(ResolvedFix))
@@ -312,6 +363,8 @@ def _receipt_from_mapping(value: object, label: str) -> ResolvedFix:
             kwargs[field.name] = SafeFix.from_mapping(fix_record)
         elif field.name == "claim_span":
             kwargs[field.name] = _claim_span_from_mapping(raw_value)
+        elif field.name == "display_context":
+            kwargs[field.name] = _display_context_from_mapping(raw_value)
         else:
             kwargs[field.name] = raw_value
 
@@ -387,6 +440,33 @@ def _command_snapshot(payload: Mapping[str, object]) -> dict[str, object]:
         text,
     )
     return _snapshot(text, protected_spans)
+
+
+def _command_locate(payload: Mapping[str, object]) -> dict[str, object]:
+    _require_fields(
+        payload,
+        allowed={"source_snapshot", "before"},
+        required={"source_snapshot", "before"},
+        label="locate input",
+    )
+    source, _, snapshot = _source_from_snapshot(
+        payload.get("source_snapshot")
+    )
+    before = _require_string(payload, "before")
+    if not before:
+        raise CliError("before must be a non-empty string")
+    if "\r" in before:
+        raise CliError("before must use LF line endings")
+    source_version = _require_string(snapshot, "source_version")
+
+    matches = [asdict(candidate) for candidate in locate_candidates(source, before)]
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "source_version": source_version,
+        "before": before,
+        "matches": matches,
+    }
 
 
 def _command_preview(payload: Mapping[str, object]) -> dict[str, object]:
@@ -581,6 +661,7 @@ def _apply_result_mapping(result: ApplyResult) -> dict[str, object]:
 
 COMMANDS = {
     "snapshot": _command_snapshot,
+    "locate": _command_locate,
     "preview": _command_preview,
     "approve": _command_approve,
     "apply": _command_apply,
@@ -635,7 +716,12 @@ def _read_json(path: str) -> Mapping[str, object]:
         raise InvalidJsonError(
             f"invalid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}"
         ) from exc
-    _reject_surrogate_strings(value)
+    except RecursionError as exc:
+        raise InvalidJsonError("JSON nesting is too deep") from exc
+    try:
+        _reject_surrogate_strings(value)
+    except RecursionError as exc:
+        raise InvalidJsonError("JSON nesting is too deep") from exc
     return _require_object(value, "input")
 
 
@@ -710,7 +796,7 @@ def _write_error(exc: Exception) -> None:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run the v1.1.1 safe-fix JSON workflow",
+        description="Run the v1.1.2 safe-fix JSON workflow",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     for command in COMMANDS:

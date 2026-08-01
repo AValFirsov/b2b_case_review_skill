@@ -14,6 +14,7 @@ from typing import Collection, Iterable, Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_STATE_MACHINE_PATH = ROOT / "references" / "safe-fix-state-machine.json"
+DISPLAY_CONTEXT_CODE_POINTS = 48
 
 _SOURCE_VERSION_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _EXPECTED_TERMINAL_STATUSES = frozenset(
@@ -32,9 +33,9 @@ _EXPECTED_SOURCE_FINGERPRINT = {
     "unicode_normalization": "NONE",
     "trimming": "NONE",
 }
-_STRING_LOCATOR_RE = re.compile(r"^paragraph-([1-9][0-9]*)$")
 _FIX_ID_RE = re.compile(r"^FIX-(?=[0-9]*[1-9])[0-9]+$")
 _FINDING_ID_RE = re.compile(r"^F-(?=[0-9]*[1-9])[0-9]+$")
+_LOCATE_CANDIDATE_ID_RE = re.compile(r"^LOC-(?=[0-9]*[1-9])[0-9]+$")
 _URL_CANDIDATE_RE = re.compile(
     r"(?i)(?<![\w@])(?:https?://|ftp://|//|www\.|mailto:|tel:)"
     r"[^\s<>{}\[\]\"'«»]+"
@@ -403,6 +404,10 @@ _STRONG_CONTENT_MARKER_RE = re.compile(
     r"эффектив\w*|лидер\w*|безотказ\w*"
     r")\b"
 )
+_HORIZONTAL_WHITESPACE_RE = re.compile(r"[ \t\u00a0\u202f]+")
+_REMOVAL_SAFETY_CLASSES = frozenset(
+    {"REMOVE_UNSUPPORTED_PART", "REMOVE_UNSUPPORTED_CLAIM"}
+)
 _ALLOWED_SAFETY_CLASSES = frozenset(
     {
         "TYPOGRAPHY_ONLY",
@@ -416,7 +421,6 @@ _ALLOWED_SAFETY_CLASSES = frozenset(
 _DETERMINISTIC_SAFETY_CLASSES = frozenset(
     {
         "TYPOGRAPHY_ONLY",
-        "REMOVE_UNSUPPORTED_PART",
         "REMOVE_UNSUPPORTED_CLAIM",
     }
 )
@@ -425,6 +429,7 @@ _SEMANTIC_CONFIRMATION_SAFETY_CLASSES = frozenset(
         "LANGUAGE_UNAMBIGUOUS",
         "ADD_EXISTING_ATTRIBUTION",
         "WEAKEN_TO_SUPPORTED",
+        "REMOVE_UNSUPPORTED_PART",
     }
 )
 _ALLOWED_ELIGIBILITY = frozenset(
@@ -561,7 +566,7 @@ class ParagraphLocator:
 
     paragraph: int
     exact: str
-    occurrence: int | None
+    occurrence: int
 
     @classmethod
     def from_value(
@@ -569,24 +574,16 @@ class ParagraphLocator:
         value: object,
         before: str,
     ) -> "ParagraphLocator":
-        if isinstance(value, str):
-            match = _STRING_LOCATOR_RE.fullmatch(value)
-            if match is None:
-                raise ValidationError(
-                    "string locator must match paragraph-<positive integer>"
-                )
-            return cls(
-                paragraph=int(match.group(1)),
-                exact=before,
-                occurrence=None,
-            )
-
         if not isinstance(value, Mapping):
-            raise ValidationError("fix.locator must be a string or object")
+            raise ValidationError("fix.locator must be an object from locate")
         return cls.from_mapping(value)
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> "ParagraphLocator":
+        unknown = set(data) - {"paragraph", "exact", "occurrence"}
+        if unknown:
+            joined = ", ".join(sorted(unknown))
+            raise ValidationError(f"locator has unknown fields: {joined}")
         paragraph = data.get("paragraph")
         exact = data.get("exact")
         occurrence = data.get("occurrence")
@@ -599,11 +596,10 @@ class ParagraphLocator:
             raise ValidationError("locator.exact must be a non-empty string")
         if "\r" in exact:
             raise ValidationError("locator.exact must use LF line endings")
-        if occurrence is not None:
-            if isinstance(occurrence, bool) or not isinstance(occurrence, int):
-                raise ValidationError("locator.occurrence must be an integer")
-            if occurrence < 1:
-                raise ValidationError("locator.occurrence must be 1-based")
+        if isinstance(occurrence, bool) or not isinstance(occurrence, int):
+            raise ValidationError("locator.occurrence must be an integer from locate")
+        if occurrence < 1:
+            raise ValidationError("locator.occurrence must be 1-based")
 
         return cls(paragraph=paragraph, exact=exact, occurrence=occurrence)
 
@@ -636,6 +632,18 @@ class TemporalAtom:
 
 
 @dataclass(frozen=True)
+class LocationCandidate:
+    """A locate-produced exact match that can be bound to a fix card."""
+
+    candidate_id: str
+    locator: ParagraphLocator
+    context_before: str
+    exact: str
+    context_after: str
+    binding_digest: str
+
+
+@dataclass(frozen=True)
 class SafeFix:
     """A validated safe-fix card."""
 
@@ -648,9 +656,28 @@ class SafeFix:
     safety_class: str
     eligibility: str
     status: str
+    locate_candidate_id: str
+    locate_binding_digest: str
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> "SafeFix":
+        allowed_fields = {
+            "id",
+            "finding_id",
+            "source_version",
+            "locator",
+            "before",
+            "after",
+            "safety_class",
+            "eligibility",
+            "status",
+            "locate_candidate_id",
+            "locate_binding_digest",
+        }
+        unknown = set(data) - allowed_fields
+        if unknown:
+            joined = ", ".join(sorted(unknown))
+            raise ValidationError(f"fix has unknown fields: {joined}")
         values = {
             key: _require_string(data, key)
             for key in (
@@ -662,6 +689,8 @@ class SafeFix:
                 "safety_class",
                 "eligibility",
                 "status",
+                "locate_candidate_id",
+                "locate_binding_digest",
             )
         }
         locator = ParagraphLocator.from_value(data.get("locator"), values["before"])
@@ -675,6 +704,18 @@ class SafeFix:
         if not _FINDING_ID_RE.fullmatch(values["finding_id"]):
             raise ValidationError(
                 "fix.finding_id must match F-<positive integer>"
+            )
+        if not _LOCATE_CANDIDATE_ID_RE.fullmatch(
+            values["locate_candidate_id"]
+        ):
+            raise ValidationError(
+                "fix.locate_candidate_id must match LOC-<positive integer>"
+            )
+        if not _SOURCE_VERSION_RE.fullmatch(
+            values["locate_binding_digest"]
+        ):
+            raise ValidationError(
+                "fix.locate_binding_digest must be a SHA-256 digest"
             )
         if not values["before"]:
             raise ValidationError("fix.before must be non-empty")
@@ -709,8 +750,19 @@ class ResolvedClaimSpan:
 
 
 @dataclass(frozen=True)
+class DisplayContext:
+    """Human-readable source context bound to a preview receipt."""
+
+    candidate_id: str
+    paragraph_lead: str
+    context_before: str
+    exact: str
+    context_after: str
+
+
+@dataclass(frozen=True)
 class ResolvedFix:
-    """Tamper-evident receipt for a previewed or approved resolved fix."""
+    """Integrity receipt for a previewed or approved resolved fix."""
 
     fix: SafeFix
     start: int
@@ -720,6 +772,7 @@ class ResolvedFix:
     claim_span: ResolvedClaimSpan | None = None
     source_contract_digest: str = ""
     semantic_confirmed: bool = False
+    display_context: DisplayContext | None = None
 
 
 @dataclass(frozen=True)
@@ -830,8 +883,8 @@ def load_state_machine(
         raise ValidationError("locator_contract.type must be PARAGRAPH")
     if locator_contract.get("index_base") != 1:
         raise ValidationError("locator_contract.index_base must be 1")
-    if locator_contract.get("pattern") != r"^paragraph-[1-9][0-9]*$":
-        raise ValidationError("locator_contract.pattern is incompatible")
+    if locator_contract.get("format") != "OBJECT_FROM_LOCATE":
+        raise ValidationError("locator_contract.format is incompatible")
     supported_forms = locator_contract.get("supported_forms")
     object_form = (
         supported_forms.get("object")
@@ -840,8 +893,10 @@ def load_state_machine(
     )
     if (
         not isinstance(object_form, Mapping)
-        or object_form.get("required_fields") != ["paragraph", "exact"]
-        or object_form.get("optional_fields") != ["occurrence"]
+        or set(supported_forms) != {"object"}
+        or object_form.get("required_fields")
+        != ["paragraph", "exact", "occurrence"]
+        or object_form.get("optional_fields") != []
         or object_form.get("paragraph_index_base") != 1
         or object_form.get("occurrence_index_base") != 1
         or object_form.get("matching") != "EXACT"
@@ -849,10 +904,35 @@ def load_state_machine(
         raise ValidationError("object locator contract is incompatible")
     if (
         locator_contract.get("zero_matches_result") != "STALE"
-        or locator_contract.get("multiple_matches_without_occurrence_result")
-        != "CONFLICT"
+        or locator_contract.get("missing_occurrence_result") != "REJECT"
         or locator_contract.get("explicit_occurrence_result")
         != "SELECT_DECLARED_EXACT_MATCH"
+        or locator_contract.get("candidate_generation") != "CLI_LOCATE_ONLY"
+        or locator_contract.get("candidate_fields")
+        != [
+            "candidate_id",
+            "locator",
+            "context_before",
+            "exact",
+            "context_after",
+            "binding_digest",
+        ]
+        or locator_contract.get("display_context_code_points")
+        != DISPLAY_CONTEXT_CODE_POINTS
+        or locator_contract.get("preview_recomputes_display_context")
+        is not True
+        or locator_contract.get("fix_binding_fields")
+        != ["locate_candidate_id", "locate_binding_digest"]
+        or locator_contract.get("binding_digest_fields")
+        != [
+            "source_version",
+            "candidate_id",
+            "locator",
+            "context_before",
+            "context_after",
+        ]
+        or locator_contract.get("preview_requires_exact_candidate_binding")
+        is not True
     ):
         raise ValidationError("locator result policy is incompatible")
     protected_policy = data.get("protected_span_policy")
@@ -893,12 +973,25 @@ def load_state_machine(
         != "APPROVED_PREVIEW_RECEIPT_ONLY"
         or receipt_policy.get("protected_manifest_reuse")
         != "EXACT_DIGEST_MATCH"
+        or receipt_policy.get("display_context_source")
+        != "CLI_RESOLVED_SPAN"
+        or receipt_policy.get("display_context_receipt_binding")
+        != "EXACT_DIGEST_MATCH"
+        or receipt_policy.get("display_context_fields")
+        != [
+            "candidate_id",
+            "paragraph_lead",
+            "context_before",
+            "exact",
+            "context_after",
+        ]
     ):
         raise ValidationError("preview receipt policy is incompatible")
 
     claim_span_contract = data.get("finding_claim_span_contract")
     if (
         not isinstance(claim_span_contract, Mapping)
+        or claim_span_contract.get("required_for_all_removals") is not True
         or claim_span_contract.get("required_for_removed_quantity") is not True
         or claim_span_contract.get("required_for_removed_date_or_period")
         is not True
@@ -914,12 +1007,24 @@ def load_state_machine(
         not isinstance(complete_claim, Mapping)
         or complete_claim.get("allowed_support")
         != ["NOT_SUPPORTED_IN_PACKAGE"]
+        or complete_claim.get("fix_span_equals_claim_span") is not True
+        or complete_claim.get("complete_paragraph_required") is not True
+        or complete_claim.get("after_exactly_empty") is not True
         or not isinstance(subclaim, Mapping)
         or subclaim.get("allowed_support")
         != [
             "PARTIALLY_SUPPORTED_IN_PACKAGE",
             "NOT_SUPPORTED_IN_PACKAGE",
         ]
+        or subclaim.get("exact_contiguous_deletion") is not True
+        or subclaim.get("other_content_changes")
+        != "BOUNDARY_CLEANUP_ONLY"
+        or subclaim.get("boundary_cleanup_allowlist")
+        != [
+            "HORIZONTAL_WHITESPACE_AT_JOIN",
+            "SPACE_BEFORE_EXISTING_PUNCTUATION",
+        ]
+        or subclaim.get("semantic_confirmation_required") is not True
     ):
         raise ValidationError("finding support contract is incompatible")
 
@@ -934,6 +1039,12 @@ def load_state_machine(
         != "PRESERVE_NEWLINE_RUN_STRUCTURE"
         or content_guard.get("language_unambiguous_policy")
         != "NO_LEXICAL_ADDITION_AND_MAX_EDIT_DISTANCE_2"
+        or content_guard.get("typography_only_policy") != "ALLOWLIST_ONLY"
+        or content_guard.get("typography_only_allowlist")
+        != ["EXISTING_HORIZONTAL_WHITESPACE_RUN_NORMALIZATION"]
+        or content_guard.get("typography_whitespace_boundary_change")
+        != "REJECT"
+        or content_guard.get("typography_punctuation_change") != "REJECT"
         or content_guard.get("unknown_semantic_change")
         != "REQUIRE_EXPLICIT_PREVIEW_AND_DECLARED_SUPPORT"
     ):
@@ -976,11 +1087,32 @@ def load_state_machine(
     fix_card = data.get("fix_card_contract")
     if not isinstance(fix_card, Mapping):
         raise ValidationError("fix_card_contract must be an object")
+    expected_fix_fields = [
+        "id",
+        "finding_id",
+        "source_version",
+        "locator",
+        "locate_candidate_id",
+        "locate_binding_digest",
+        "before",
+        "after",
+        "safety_class",
+        "eligibility",
+        "status",
+    ]
+    if fix_card.get("required_fields") != expected_fix_fields:
+        raise ValidationError("fix_card_contract fields are incompatible")
+    if fix_card.get("additional_properties") is not False:
+        raise ValidationError(
+            "fix_card_contract must reject additional properties"
+        )
     field_rules = fix_card.get("field_rules")
     if not isinstance(field_rules, Mapping):
         raise ValidationError("fix_card_contract.field_rules must be an object")
     id_rule = field_rules.get("id")
     finding_id_rule = field_rules.get("finding_id")
+    locate_id_rule = field_rules.get("locate_candidate_id")
+    locate_digest_rule = field_rules.get("locate_binding_digest")
     if (
         not isinstance(id_rule, Mapping)
         or id_rule.get("pattern") != _FIX_ID_RE.pattern
@@ -991,6 +1123,16 @@ def load_state_machine(
         or finding_id_rule.get("pattern") != _FINDING_ID_RE.pattern
     ):
         raise ValidationError("finding ID pattern is incompatible")
+    if (
+        not isinstance(locate_id_rule, Mapping)
+        or locate_id_rule.get("pattern") != _LOCATE_CANDIDATE_ID_RE.pattern
+    ):
+        raise ValidationError("locate candidate ID pattern is incompatible")
+    if (
+        not isinstance(locate_digest_rule, Mapping)
+        or locate_digest_rule.get("pattern") != _SOURCE_VERSION_RE.pattern
+    ):
+        raise ValidationError("locate binding digest pattern is incompatible")
 
     return SafeFixStateMachine(
         schema_version=schema_version,
@@ -1008,6 +1150,101 @@ def calculate_source_version(source: SourceMaterial) -> str:
         encoded = canonical_text.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise SourceFormatError("Source text is not valid UTF-8") from exc
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def locate_candidates(
+    source: SourceMaterial,
+    before: str,
+) -> tuple[LocationCandidate, ...]:
+    """Return every exact canonical match with an integrity binding."""
+    source_material = _validate_source_material(source)
+    if not isinstance(before, str) or not before:
+        raise ValidationError("before must be a non-empty string")
+    if "\r" in before:
+        raise ValidationError("before must use LF line endings")
+
+    source_text = _canonicalize_source_text(source_material.text)
+    canonical_material = replace(source_material, text=source_text)
+    source_version = calculate_source_version(canonical_material)
+    candidates: list[LocationCandidate] = []
+    for paragraph_number, (paragraph_start, paragraph_end) in enumerate(
+        paragraph_spans(source_text),
+        start=1,
+    ):
+        paragraph_text = source_text[paragraph_start:paragraph_end]
+        for occurrence, relative_start in enumerate(
+            _exact_occurrences(paragraph_text, before),
+            start=1,
+        ):
+            relative_end = relative_start + len(before)
+            candidate_id = f"LOC-{len(candidates) + 1:02d}"
+            locator = ParagraphLocator(
+                paragraph=paragraph_number,
+                exact=before,
+                occurrence=occurrence,
+            )
+            context_before = paragraph_text[
+                max(0, relative_start - DISPLAY_CONTEXT_CODE_POINTS)
+                : relative_start
+            ]
+            context_after = paragraph_text[
+                relative_end
+                : min(
+                    len(paragraph_text),
+                    relative_end + DISPLAY_CONTEXT_CODE_POINTS,
+                )
+            ]
+            candidates.append(
+                LocationCandidate(
+                    candidate_id=candidate_id,
+                    locator=locator,
+                    context_before=context_before,
+                    exact=before,
+                    context_after=context_after,
+                    binding_digest=_location_binding_digest(
+                        source_version,
+                        candidate_id,
+                        locator,
+                        context_before,
+                        context_after,
+                    ),
+                )
+            )
+    return tuple(candidates)
+
+
+def _exact_occurrences(text: str, exact: str) -> tuple[int, ...]:
+    matches: list[int] = []
+    start = 0
+    while True:
+        index = text.find(exact, start)
+        if index < 0:
+            return tuple(matches)
+        matches.append(index)
+        start = index + 1
+
+
+def _location_binding_digest(
+    source_version: str,
+    candidate_id: str,
+    locator: ParagraphLocator,
+    context_before: str,
+    context_after: str,
+) -> str:
+    payload = {
+        "source_version": source_version,
+        "candidate_id": candidate_id,
+        "locator": _locator_payload(locator),
+        "context_before": context_before,
+        "context_after": context_after,
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
@@ -1081,6 +1318,7 @@ def preview_fixes(
             raise ValidationError(f"{fix.finding_id} is not open")
         if fix.source_version != current_version:
             raise StaleFixError(f"{fix.id} source_version does not match")
+        _validate_locate_binding(canonical_material, fix)
         resolved_fix = _resolve_fix(canonical_text, fix)
         protected_kind = _invalid_protected_change(
             canonical_text,
@@ -1309,6 +1547,7 @@ def apply_fixes(
             continue
 
         try:
+            _validate_locate_binding(canonical_material, fix)
             resolved_fix = _resolve_fix(canonical_text, fix)
             if (
                 resolved_fix.start != receipt.start
@@ -1317,6 +1556,12 @@ def apply_fixes(
                 terminal[fix.id] = (
                     "STALE",
                     "Resolved span differs from the preview receipt",
+                )
+                continue
+            if resolved_fix.display_context != receipt.display_context:
+                terminal[fix.id] = (
+                    "STALE",
+                    "Display context differs from the preview receipt",
                 )
                 continue
             protected_kind = _invalid_protected_change(
@@ -1517,7 +1762,66 @@ def _resolve_fix(source_text: str, fix: SafeFix) -> ResolvedFix:
     )
     if source_text[start:end] != fix.before:
         raise StaleFixError(f"{fix.id} source fragment has changed")
-    return ResolvedFix(fix=fix, start=start, end=end)
+    return ResolvedFix(
+        fix=fix,
+        start=start,
+        end=end,
+        display_context=_display_context_for_span(
+            source_text,
+            start,
+            end,
+            fix.locate_candidate_id,
+        ),
+    )
+
+
+def _validate_locate_binding(
+    source: SourceMaterial,
+    fix: SafeFix,
+) -> None:
+    for candidate in locate_candidates(source, fix.before):
+        if candidate.candidate_id != fix.locate_candidate_id:
+            continue
+        if (
+            candidate.locator != fix.locator
+            or candidate.binding_digest != fix.locate_binding_digest
+        ):
+            raise StaleFixError(
+                f"{fix.id} locate candidate binding does not match"
+            )
+        return
+    raise StaleFixError(
+        f"{fix.id} must reuse a candidate produced by locate"
+    )
+
+
+def _display_context_for_span(
+    source_text: str,
+    start: int,
+    end: int,
+    candidate_id: str,
+) -> DisplayContext:
+    for paragraph_start, paragraph_end in paragraph_spans(source_text):
+        if paragraph_start <= start and end <= paragraph_end:
+            paragraph_text = source_text[paragraph_start:paragraph_end]
+            relative_start = start - paragraph_start
+            relative_end = end - paragraph_start
+            context_start = max(
+                0,
+                relative_start - DISPLAY_CONTEXT_CODE_POINTS,
+            )
+            context_end = min(
+                len(paragraph_text),
+                relative_end + DISPLAY_CONTEXT_CODE_POINTS,
+            )
+            return DisplayContext(
+                candidate_id=candidate_id,
+                paragraph_lead=paragraph_text[:DISPLAY_CONTEXT_CODE_POINTS],
+                context_before=paragraph_text[context_start:relative_start],
+                exact=paragraph_text[relative_start:relative_end],
+                context_after=paragraph_text[relative_end:context_end],
+            )
+    raise ValidationError("resolved fix must stay inside one paragraph")
 
 
 def _resolve_locator_span(
@@ -1642,6 +1946,8 @@ def _fix_payload_digest(fix: SafeFix) -> str:
         "safety_class": fix.safety_class,
         "eligibility": fix.eligibility,
         "status": fix.status,
+        "locate_candidate_id": fix.locate_candidate_id,
+        "locate_binding_digest": fix.locate_binding_digest,
     }
     encoded = json.dumps(
         payload,
@@ -1654,6 +1960,7 @@ def _fix_payload_digest(fix: SafeFix) -> str:
 
 def _receipt_payload_digest(receipt: ResolvedFix) -> str:
     claim_span = receipt.claim_span
+    display_context = receipt.display_context
     payload = {
         "card_digest": _fix_payload_digest(receipt.fix),
         "start": receipt.start,
@@ -1669,6 +1976,17 @@ def _receipt_payload_digest(receipt: ResolvedFix) -> str:
                 "start": claim_span.start,
                 "end": claim_span.end,
                 "text_digest": claim_span.text_digest,
+            }
+        ),
+        "display_context": (
+            None
+            if display_context is None
+            else {
+                "candidate_id": display_context.candidate_id,
+                "paragraph_lead": display_context.paragraph_lead,
+                "context_before": display_context.context_before,
+                "exact": display_context.exact,
+                "context_after": display_context.context_after,
             }
         ),
     }
@@ -1701,6 +2019,46 @@ def _protected_manifest_digest(
 def _validate_receipt_integrity(receipt: ResolvedFix) -> None:
     if receipt.start < 0 or receipt.end <= receipt.start:
         raise ValidationError(f"{receipt.fix.id} preview span is invalid")
+    context = receipt.display_context
+    if not isinstance(context, DisplayContext):
+        raise ValidationError(
+            f"{receipt.fix.id} preview display context is missing"
+        )
+    if context.exact != receipt.fix.before:
+        raise ValidationError(
+            f"{receipt.fix.id} preview display context changed"
+        )
+    if context.candidate_id != receipt.fix.locate_candidate_id:
+        raise ValidationError(
+            f"{receipt.fix.id} preview locate candidate changed"
+        )
+    if not _SOURCE_VERSION_RE.fullmatch(
+        receipt.fix.locate_binding_digest
+    ):
+        raise ValidationError(
+            f"{receipt.fix.id} locate binding receipt is invalid"
+        )
+    if any(
+        "\r" in value
+        for value in (
+            context.candidate_id,
+            context.paragraph_lead,
+            context.context_before,
+            context.exact,
+            context.context_after,
+        )
+    ):
+        raise ValidationError(
+            f"{receipt.fix.id} preview display context must use LF"
+        )
+    if (
+        len(context.paragraph_lead) > DISPLAY_CONTEXT_CODE_POINTS
+        or len(context.context_before) > DISPLAY_CONTEXT_CODE_POINTS
+        or len(context.context_after) > DISPLAY_CONTEXT_CODE_POINTS
+    ):
+        raise ValidationError(
+            f"{receipt.fix.id} preview display context is too long"
+        )
     if receipt.payload_digest != _receipt_payload_digest(
         replace(receipt, payload_digest="")
     ):
@@ -1988,9 +2346,17 @@ def _validate_content_change(
 
     _validate_safety_class_change(source_text, fix, finding)
 
+    resolved_claim = None
+    if fix.safety_class in _REMOVAL_SAFETY_CLASSES:
+        resolved_claim = _validate_claim_removal(
+            source_text,
+            resolved,
+            finding,
+        )
+
     before_quantities = _quantity_atoms(fix.before)
     after_quantities = _quantity_atoms(fix.after)
-    resolved_claim = _validate_atom_change(
+    quantity_claim = _validate_atom_change(
         source_text,
         resolved,
         finding,
@@ -2010,14 +2376,23 @@ def _validate_content_change(
         "date or period",
     )
     if (
-        resolved_claim is not None
+        quantity_claim is not None
         and temporal_claim is not None
-        and resolved_claim != temporal_claim
+        and quantity_claim != temporal_claim
     ):
         raise UnsafeContentChangeError(
             f"{fix.id} removes values from different claim spans"
         )
-    resolved_claim = resolved_claim or temporal_claim
+    for atom_claim in (quantity_claim, temporal_claim):
+        if (
+            resolved_claim is not None
+            and atom_claim is not None
+            and resolved_claim != atom_claim
+        ):
+            raise UnsafeContentChangeError(
+                f"{fix.id} atom change does not match the linked claim span"
+            )
+        resolved_claim = resolved_claim or atom_claim
 
     if (
         fix.safety_class == "REMOVE_UNSUPPORTED_CLAIM"
@@ -2128,22 +2503,13 @@ def _validate_safety_class_change(
             raise UnsafeContentChangeError(
                 f"{fix.id} can remove only an unsupported claim part"
             )
-        if not _is_word_subsequence(fix.after, fix.before):
-            raise UnsafeContentChangeError(
-                f"{fix.id} changes content instead of only removing it"
-            )
     elif fix.safety_class == "REMOVE_UNSUPPORTED_CLAIM":
         if support != "NOT_SUPPORTED_IN_PACKAGE":
             raise UnsafeContentChangeError(
                 f"{fix.id} can remove only a fully unsupported claim"
             )
     elif fix.safety_class == "TYPOGRAPHY_ONLY":
-        before_tokens = _lexical_tokens(_mask_factual_atoms(fix.before))
-        after_tokens = _lexical_tokens(_mask_factual_atoms(fix.after))
-        if before_tokens != after_tokens:
-            raise UnsafeContentChangeError(
-                f"{fix.id} changes words in a typography-only fix"
-            )
+        _validate_typography_change(fix)
     elif fix.safety_class == "LANGUAGE_UNAMBIGUOUS":
         _validate_unambiguous_language_change(fix)
 
@@ -2167,6 +2533,104 @@ def _finding_supported_replacement(finding: object) -> str | None:
     if isinstance(value, str):
         return value
     return None
+
+
+def _validate_typography_change(fix: SafeFix) -> None:
+    normalized_before = _HORIZONTAL_WHITESPACE_RE.sub(" ", fix.before)
+    normalized_after = _HORIZONTAL_WHITESPACE_RE.sub(" ", fix.after)
+    if normalized_before != normalized_after:
+        raise UnsafeContentChangeError(
+            f"{fix.id} changes a horizontal-whitespace boundary or a "
+            "non-whitespace character in a typography-only fix"
+        )
+
+
+def _validate_claim_removal(
+    source_text: str,
+    resolved: ResolvedFix,
+    finding: object,
+) -> ResolvedClaimSpan:
+    fix = resolved.fix
+    claim_span = _resolve_finding_claim_span(
+        source_text,
+        fix.finding_id,
+        finding,
+    )
+    claim_text = source_text[claim_span.start:claim_span.end]
+    if not _contains_claim_content(claim_text):
+        raise UnsafeContentChangeError(
+            f"{fix.id} linked claim span has no claim content"
+        )
+    if fix.safety_class == "REMOVE_UNSUPPORTED_CLAIM":
+        if claim_span.scope != "CLAIM":
+            raise UnsafeContentChangeError(
+                f"{fix.id} requires a CLAIM boundary"
+            )
+        if (
+            resolved.start != claim_span.start
+            or resolved.end != claim_span.end
+            or fix.after != ""
+        ):
+            raise UnsafeContentChangeError(
+                f"{fix.id} must delete exactly the complete claim span"
+            )
+        if not _span_is_complete_paragraph(
+            source_text,
+            claim_span.start,
+            claim_span.end,
+        ):
+            raise UnsafeContentChangeError(
+                f"{fix.id} deterministic claim removal must delete a "
+                "complete paragraph"
+            )
+        return claim_span
+
+    if claim_span.scope != "SUBCLAIM":
+        raise UnsafeContentChangeError(
+            f"{fix.id} requires a SUBCLAIM boundary"
+        )
+    if (
+        claim_span.start < resolved.start
+        or claim_span.end > resolved.end
+    ):
+        raise UnsafeContentChangeError(
+            f"{fix.id} must contain the complete linked subclaim span"
+        )
+
+    relative_start = claim_span.start - resolved.start
+    relative_end = claim_span.end - resolved.start
+    removed_text = fix.before[relative_start:relative_end]
+    if not removed_text.strip():
+        raise UnsafeContentChangeError(
+            f"{fix.id} linked subclaim must contain claim content"
+        )
+
+    left = fix.before[:relative_start]
+    right = fix.before[relative_end:]
+    if fix.after not in _allowed_subclaim_remainders(left, right):
+        raise UnsafeContentChangeError(
+            f"{fix.id} changes more than the linked unsupported subclaim"
+        )
+    return claim_span
+
+
+def _span_is_complete_paragraph(
+    source_text: str,
+    start: int,
+    end: int,
+) -> bool:
+    return any(
+        paragraph_start == start and paragraph_end == end
+        for paragraph_start, paragraph_end in paragraph_spans(source_text)
+    )
+
+
+def _contains_claim_content(text: str) -> bool:
+    return bool(
+        _lexical_tokens(text)
+        or _quantity_atoms(text)
+        or _temporal_atoms(text)
+    )
 
 
 def _validate_unambiguous_language_change(fix: SafeFix) -> None:
@@ -2272,12 +2736,6 @@ def _lexical_tokens(text: str) -> tuple[str, ...]:
             text,
         )
     )
-
-
-def _is_word_subsequence(candidate_text: str, original_text: str) -> bool:
-    candidate = _lexical_tokens(_mask_factual_atoms(candidate_text))
-    original = _lexical_tokens(_mask_factual_atoms(original_text))
-    return _is_subsequence(candidate, original)
 
 
 def _edit_distance(left: str, right: str, *, limit: int) -> int:
@@ -2397,11 +2855,11 @@ def _validate_atom_change(
             )
         relative_start = claim_span.start - resolved.start
         relative_end = claim_span.end - resolved.start
-        remainder = (
-            fix.before[:relative_start]
-            + fix.before[relative_end:]
+        allowed_remainders = _allowed_subclaim_remainders(
+            fix.before[:relative_start],
+            fix.before[relative_end:],
         )
-        if fix.after not in _allowed_subclaim_remainders(remainder):
+        if fix.after not in allowed_remainders:
             raise UnsafeContentChangeError(
                 f"{fix.id} changes more than the linked unsupported subclaim"
             )
@@ -2420,12 +2878,18 @@ def _resolve_finding_claim_span(
 ) -> ResolvedClaimSpan:
     if not isinstance(finding, Mapping):
         raise UnsafeContentChangeError(
-            f"{finding_id} must declare claim_span for numeric removal"
+            f"{finding_id} must declare claim_span for claim removal"
         )
     record = finding.get("claim_span")
     if not isinstance(record, Mapping):
         raise UnsafeContentChangeError(
-            f"{finding_id} must declare claim_span for numeric removal"
+            f"{finding_id} must declare claim_span for claim removal"
+        )
+    unknown = set(record) - {"scope", "locator"}
+    if unknown:
+        joined = ", ".join(sorted(unknown))
+        raise UnsafeContentChangeError(
+            f"{finding_id}.claim_span has unknown fields: {joined}"
         )
     scope = record.get("scope")
     locator_value = record.get("locator")
@@ -2456,23 +2920,27 @@ def _resolve_finding_claim_span(
     )
 
 
-def _allowed_subclaim_remainders(remainder: str) -> frozenset[str]:
-    variants = {remainder}
-    cleaned = remainder.strip()
-    cleaned = re.sub(r"^[,;:—–-]+\s*", "", cleaned)
-    cleaned = re.sub(r"\s*[,;:—–-]+$", "", cleaned)
-    variants.add(cleaned)
-    if cleaned:
-        first_alpha = next(
-            (index for index, char in enumerate(cleaned) if char.isalpha()),
-            None,
-        )
-        if first_alpha is not None:
-            variants.add(
-                cleaned[:first_alpha]
-                + cleaned[first_alpha].upper()
-                + cleaned[first_alpha + 1 :]
-            )
+def _allowed_subclaim_remainders(
+    left: str,
+    right: str,
+) -> frozenset[str]:
+    """Return exact deletion plus local horizontal-space cleanup variants."""
+    variants = {left + right}
+    left_without_space = left.rstrip(" \t\u00a0\u202f")
+    right_without_space = right.lstrip(" \t\u00a0\u202f")
+    if left_without_space == left and right_without_space == right:
+        return frozenset(variants)
+
+    if not left_without_space or not right_without_space:
+        separator = ""
+    elif (
+        right_without_space[0] in ".,!?;:%)]}»”’"
+        or left_without_space[-1] in "([{\«“‘"
+    ):
+        separator = ""
+    else:
+        separator = " "
+    variants.add(left_without_space + separator + right_without_space)
     return frozenset(variants)
 
 
@@ -2786,6 +3254,8 @@ def _is_subsequence(
 __all__ = [
     "ApplyResult",
     "DEFAULT_STATE_MACHINE_PATH",
+    "DISPLAY_CONTEXT_CODE_POINTS",
+    "DisplayContext",
     "FixConflictError",
     "FixOutcome",
     "InvalidTransitionError",
