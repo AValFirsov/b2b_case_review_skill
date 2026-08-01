@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the deterministic repository artifacts for b2b-case-review v1.1.2.
+"""Validate the deterministic repository artifacts for b2b-case-review v1.2.0.
 
 The validator deliberately covers only versioned repository artifacts and
 structured test fixtures. It does not claim to validate arbitrary free-form
@@ -343,7 +343,7 @@ PROHIBITED_PLATFORM_PATTERNS = (
 
 
 class ArtifactValidationError(ValueError):
-    """Raised when a repository artifact violates the v1.1 contract."""
+    """Raised when a repository artifact violates its versioned contract."""
 
 
 def load_json(path: Path) -> Any:
@@ -679,8 +679,13 @@ def validate_safe_fix_machine(
     """Validate the executable contract for preview-first safe fixes."""
 
     _require(
-        state_machine.get("schema_version") == "1.1",
-        "safe-fix-state-machine.schema_version must be 1.1",
+        state_machine.get("schema_version") == "2.0",
+        "safe-fix-state-machine.schema_version must be 2.0",
+    )
+    _require(
+        state_machine.get("skill_release") == "1.2.0"
+        and state_machine.get("cli_wire_schema_version") == "1.2.0",
+        "safe-fix release and CLI wire versions are incomplete",
     )
     _require(
         state_machine.get("initial_status") == "PROPOSED",
@@ -736,12 +741,16 @@ def validate_safe_fix_machine(
         isinstance(apply_preconditions, list)
         and all(isinstance(item, Mapping) for item in apply_preconditions)
         and [item.get("id") for item in apply_preconditions]
-        == [f"APPLY-{number:02d}" for number in range(1, 11)],
-        "safe-fix apply preconditions must contain APPLY-01 through APPLY-10",
+        == [f"APPLY-{number:02d}" for number in range(1, 12)],
+        "safe-fix apply preconditions must contain APPLY-01 through APPLY-11",
     )
     for transition, required_ids in {
         "PROPOSED->PREVIEWED": ["PREVIEW-01", "PREVIEW-02"],
-        "PREVIEWED->APPROVED": ["APPROVE-01", "APPROVE-02"],
+        "PREVIEWED->APPROVED": [
+            "APPROVE-01",
+            "APPROVE-02",
+            "APPROVE-03",
+        ],
         "PREVIEWED->REJECTED": ["REJECT-01"],
         "APPROVED->STALE": ["STALE-01", "STALE-02"],
         "APPROVED->CONFLICT": ["CONFLICT-01", "CONFLICT-02"],
@@ -768,6 +777,167 @@ def validate_safe_fix_machine(
                 item.get("description_ru"),
                 f"preconditions.{transition}[{index}].description_ru",
             )
+
+    session_policy = state_machine.get("runtime_session_policy")
+    _require(
+        isinstance(session_policy, Mapping)
+        and session_policy.get("required_for_two_turn_apply") is True
+        and session_policy.get("skill_workflow_mode") == "SESSION_ONLY"
+        and session_policy.get("stateless_cli_mode")
+        == "LEGACY_LIBRARY_NOT_ALLOWED_FOR_SKILL_APPLY"
+        and session_policy.get("shell_exit_cleanup_forbidden") is True
+        and session_policy.get("approval_requires_active_session") is True
+        and session_policy.get("approval_requires_stored_render_preview") is True
+        and session_policy.get("approval_confirmation_scope")
+        == "RENDERED_SELECTED_FIX_IDS_ONLY"
+        and session_policy.get("session_ttl_seconds") == 86_400
+        and session_policy.get("lost_session_id")
+        == "INVALIDATE_CONFIRMATION_AND_REPEAT_PREVIEW"
+        and session_policy.get("lost_or_expired_session")
+        == "DELETE_SESSION_INVALIDATE_CONFIRMATION_AND_REPEAT_PREVIEW"
+        and session_policy.get("session_apply_scope")
+        == "ALL_APPROVED_RECEIPTS_NO_SUBSET"
+        and session_policy.get("terminal_apply_replay")
+        == "RETURN_STORED_RESULT_IDEMPOTENTLY"
+        and session_policy.get("workflow")
+        == [
+            "SESSION_INIT",
+            "SNAPSHOT",
+            "LOCATE_PROTECTION_TARGETS",
+            "PROTECT",
+            "LOCATE_FIX_TARGETS",
+            "PREVIEW",
+            "RENDER_PREVIEW",
+            "WAIT_FOR_USER",
+            "SESSION_STATUS",
+            "APPROVE",
+            "APPLY",
+            "SESSION_CLEANUP",
+            "FULL_REVIEW",
+        ],
+        "safe-fix runtime session policy is incomplete",
+    )
+    session_storage = (
+        session_policy.get("storage")
+        if isinstance(session_policy, Mapping)
+        else None
+    )
+    _require(
+        isinstance(session_storage, Mapping)
+        and session_storage.get("directory_mode") == "0700"
+        and session_storage.get("scope")
+        == "DEDICATED_USER_ONLY_TEMP_ROOT"
+        and session_storage.get("posix_parent") == "CANONICAL_SYSTEM_TMP"
+        and session_storage.get("trust_tmpdir_environment") is False,
+        "safe-fix runtime session storage policy is incomplete",
+    )
+
+    render_policy = state_machine.get("render_preview_policy")
+    _require(
+        isinstance(render_policy, Mapping)
+        and render_policy.get("command") == "render-preview"
+        and render_policy.get("output_format") == "ASCII_ESCAPED_JSON_V1"
+        and render_policy.get("raw_untrusted_markdown_forbidden") is True
+        and render_policy.get("readable_representation")
+        == "DISPLAY_ESCAPED"
+        and render_policy.get("authoritative_representation")
+        == "ASCII_ESCAPED"
+        and render_policy.get("flagged_unicode_categories")
+        == [
+            "BIDI_CONTROL",
+            "ZERO_WIDTH",
+            "NBSP",
+            "COMBINING",
+            "CONTROL",
+        ],
+        "safe-fix render-preview policy is incomplete",
+    )
+    _require(
+        render_policy.get("required_card_fields")
+        == [
+            "fix_id",
+            "finding_id",
+            "safety_class",
+            "eligibility",
+            "location",
+            "before",
+            "after",
+            "preview_payload_digest",
+            "changed_code_points",
+        ],
+        "safe-fix render-preview card fields are incomplete",
+    )
+    _require(
+        render_policy.get("location_fields")
+        == [
+            "candidate_id",
+            "locate_binding_digest",
+            "paragraph_lead",
+            "context_before",
+            "exact",
+            "context_after",
+        ]
+        and render_policy.get("safe_fragment_fields")
+        == [
+            "display_escaped",
+            "ascii_escaped",
+            "code_point_length",
+            "flagged_code_points",
+        ],
+        "safe-fix render-preview nested fields are incomplete",
+    )
+
+    limits = state_machine.get("quantitative_limits")
+    _require(
+        isinstance(limits, Mapping)
+        and limits.get("error_code") == "LIMIT_EXCEEDED"
+        and limits.get("max_json_bytes") == 5 * 1024 * 1024
+        and limits.get("max_source_code_points") == 250_000
+        and limits.get("max_paragraphs") == 10_000
+        and limits.get("max_before_code_points") == 20_000
+        and limits.get("max_after_code_points") == 20_000
+        and limits.get("max_fixes") == 200
+        and limits.get("max_findings") == 1_000
+        and limits.get("max_receipts") == 200
+        and limits.get("max_protected_spans") == 2_000
+        and limits.get("max_locate_matches") == 500
+        and limits.get("max_result_code_points") == 250_000
+        and limits.get("max_render_work_code_points") == 100_000
+        and limits.get("max_diff_matrix_cells") == 50_000
+        and limits.get("enforcement")
+        == "STREAMING_BEFORE_OUTPUT_WITH_PRE_MATERIALIZATION_WORK_CAP",
+        "safe-fix quantitative limits are incomplete",
+    )
+    expansion = limits.get("after_expansion")
+    _require(
+        isinstance(expansion, Mapping)
+        and expansion.get("ratio") == 4
+        and expansion.get("allowance_code_points") == 2_048,
+        "safe-fix after expansion policy is incomplete",
+    )
+
+    wire = state_machine.get("cli_wire_contract")
+    _require(
+        isinstance(wire, Mapping)
+        and wire.get("schema_version") == "1.2.0"
+        and wire.get("versioned_independently_from_artifact_schema") is True
+        and wire.get("strict_json") is True
+        and wire.get("additional_properties_default") is False
+        and wire.get("commands")
+        == [
+            "session-init",
+            "session-status",
+            "session-cleanup",
+            "snapshot",
+            "locate",
+            "protect",
+            "preview",
+            "render-preview",
+            "approve",
+            "apply",
+        ],
+        "safe-fix CLI wire contract is incomplete",
+    )
 
     fingerprint = state_machine.get("source_fingerprint")
     _require(
@@ -882,6 +1052,21 @@ def validate_safe_fix_machine(
     _require(
         isinstance(protected_policy, Mapping)
         and protected_policy.get("caller_annotation_required") is True
+        and protected_policy.get("canonical_command") == "protect"
+        and protected_policy.get("manual_offset_calculation_forbidden") is True
+        and protected_policy.get("protection_reviewed_required_before_preview")
+        is True
+        and protected_policy.get("protection_reviewed_field")
+        == "source_snapshot.protection_reviewed"
+        and protected_policy.get("explicit_kinds")
+        == [
+            "BRAND",
+            "COMPANY",
+            "PARTICIPANT",
+            "DIRECT_QUOTE",
+            "CONFIRMED_QUANTITY",
+            "CODE_OR_IDENTIFIER",
+        ]
         and protected_policy.get("automatic_kinds")
         == [
             "URL",
@@ -894,6 +1079,32 @@ def validate_safe_fix_machine(
         and protected_policy.get("coordinate_space") == "CANONICAL_LF_TEXT"
         and protected_policy.get("index_unit") == "UNICODE_CODE_POINT",
         "safe-fix protected span policy is incomplete",
+    )
+    protect_contract = protected_policy.get("protect_input_contract")
+    _require(
+        isinstance(protect_contract, Mapping)
+        and protect_contract.get("required_fields") == ["annotations"]
+        and protect_contract.get("session_mode_required_fields")
+        == ["runtime_session_id"]
+        and protect_contract.get("session_mode_optional_fields")
+        == ["source_snapshot"]
+        and protect_contract.get("stateless_required_fields")
+        == ["source_snapshot"]
+        and protect_contract.get("stateless_protection_provenance")
+        == "CALLER_ASSERTED_NOT_SESSION_BOUND"
+        and protect_contract.get("empty_annotations_meaning")
+        == "EXPLICITLY_REVIEWED_NO_ADDITIONAL_SPANS"
+        and protect_contract.get("annotation_required_fields")
+        == [
+            "locator",
+            "locate_candidate_id",
+            "locate_binding_digest",
+            "kind",
+        ]
+        and protect_contract.get("binding") == "EXACT_LOCATE_CANDIDATE"
+        and protect_contract.get("output")
+        == "CANONICAL_SNAPSHOT_WITH_PROTECTION_REVIEWED_TRUE",
+        "safe-fix protect input contract is incomplete",
     )
     overlap_policy = protected_policy.get("overlap_policy")
     _require(
@@ -909,10 +1120,16 @@ def validate_safe_fix_machine(
         isinstance(receipt_policy, Mapping)
         and receipt_policy.get("hash_algorithm") == "SHA-256"
         and receipt_policy.get("approval_input") == "PREVIEW_RECEIPT_ONLY"
+        and receipt_policy.get("session_approval_input")
+        == "STORED_PREVIEW_AND_RENDER_RECEIPTS"
+        and receipt_policy.get("session_confirmed_ids_scope")
+        == "RENDERED_SELECTED_FIX_IDS_ONLY"
         and receipt_policy.get("approval_confirmation")
         == "EXPLICIT_FIX_ID_LIST"
         and receipt_policy.get("application_input")
         == "APPROVED_PREVIEW_RECEIPT_ONLY"
+        and receipt_policy.get("session_application_input")
+        == "STORED_APPROVED_RECEIPT"
         and receipt_policy.get("protected_manifest_reuse")
         == "EXACT_DIGEST_MATCH"
         and receipt_policy.get("display_context_source")

@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,6 +14,19 @@ from safe_fix_engine import (  # noqa: E402
     DEFAULT_STATE_MACHINE_PATH,
     FixConflictError,
     InvalidTransitionError,
+    LimitExceededError,
+    MAX_AFTER_CODE_POINTS,
+    MAX_AFTER_EXPANSION_ALLOWANCE_CODE_POINTS,
+    MAX_BEFORE_CODE_POINTS,
+    MAX_DIFF_MATRIX_CELLS,
+    MAX_FIXES,
+    MAX_JSON_BYTES,
+    MAX_LOCATE_MATCHES,
+    MAX_PROTECTED_SPANS,
+    MAX_RECEIPTS,
+    MAX_RENDER_WORK_CODE_POINTS,
+    MAX_RESULT_CODE_POINTS,
+    MAX_SOURCE_CODE_POINTS,
     ProtectedFragmentError,
     ProtectedSpan,
     SourceMaterial,
@@ -22,6 +36,8 @@ from safe_fix_engine import (  # noqa: E402
     UnknownFixError,
     UnsafeContentChangeError,
     ValidationError,
+    _edit_distance,
+    _line_token_membership_changed,
     apply_fixes,
     approve_fixes,
     calculate_source_version,
@@ -177,7 +193,9 @@ class SafeFixEngineTests(unittest.TestCase):
         }
 
     def test_state_machine_contract_loads(self):
-        self.assertEqual(self.machine.schema_version, "1.1")
+        self.assertEqual(self.machine.schema_version, "2.0")
+        self.assertEqual(self.machine.skill_release, "1.2.0")
+        self.assertEqual(self.machine.cli_wire_schema_version, "1.2.0")
         self.assertEqual(self.machine.initial_status, "PROPOSED")
         self.assertEqual(
             self.machine.terminal_statuses,
@@ -191,6 +209,32 @@ class SafeFixEngineTests(unittest.TestCase):
             path = Path(temp_dir) / "invalid-machine.json"
             path.write_text(json.dumps(data), encoding="utf-8")
             with self.assertRaises(ValidationError):
+                load_state_machine(path)
+
+    def test_state_machine_quantitative_limits_match_engine(self):
+        data = json.loads(
+            DEFAULT_STATE_MACHINE_PATH.read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            data["quantitative_limits"]["max_json_bytes"],
+            MAX_JSON_BYTES,
+        )
+        self.assertEqual(
+            data["quantitative_limits"]["max_render_work_code_points"],
+            MAX_RENDER_WORK_CODE_POINTS,
+        )
+        self.assertEqual(
+            data["quantitative_limits"]["max_diff_matrix_cells"],
+            MAX_DIFF_MATRIX_CELLS,
+        )
+        data["quantitative_limits"]["max_locate_matches"] += 1
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "invalid-limits-machine.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValidationError,
+                "quantitative_limits",
+            ):
                 load_state_machine(path)
 
     def test_source_version_is_exact_utf8_lf_sha256(self):
@@ -247,6 +291,279 @@ class SafeFixEngineTests(unittest.TestCase):
             calculate_source_version(url_material),
             self.cases["source_version"],
         )
+
+    def test_limit_error_has_stable_structured_payload(self):
+        error = LimitExceededError(
+            "locate.matches",
+            MAX_LOCATE_MATCHES,
+            MAX_LOCATE_MATCHES + 1,
+            "matches",
+        )
+
+        self.assertIsInstance(error, ValidationError)
+        self.assertEqual(error.code, "LIMIT_EXCEEDED")
+        self.assertEqual(error.field, "locate.matches")
+        self.assertEqual(error.limit, MAX_LOCATE_MATCHES)
+        self.assertEqual(error.actual, MAX_LOCATE_MATCHES + 1)
+        self.assertEqual(error.unit, "matches")
+        self.assertEqual(
+            error.to_dict(),
+            {
+                "code": "LIMIT_EXCEEDED",
+                "field": "locate.matches",
+                "limit": MAX_LOCATE_MATCHES,
+                "actual": MAX_LOCATE_MATCHES + 1,
+                "unit": "matches",
+            },
+        )
+
+    def test_source_limit_uses_canonical_code_points(self):
+        with self.assertRaises(LimitExceededError) as raised:
+            calculate_source_version(
+                SourceMaterial.from_text(
+                    "а" * (MAX_SOURCE_CODE_POINTS + 1)
+                )
+            )
+
+        self.assertEqual(raised.exception.field, "source.text")
+        self.assertEqual(raised.exception.limit, MAX_SOURCE_CODE_POINTS)
+        self.assertEqual(
+            raised.exception.actual,
+            MAX_SOURCE_CODE_POINTS + 1,
+        )
+        self.assertEqual(raised.exception.unit, "code_points")
+
+    def test_locate_match_limit_fails_at_first_excess_match(self):
+        material = SourceMaterial.from_text("a" * MAX_LOCATE_MATCHES)
+        self.assertEqual(
+            len(locate_candidates(material, "a")),
+            MAX_LOCATE_MATCHES,
+        )
+
+        with self.assertRaises(LimitExceededError) as raised:
+            locate_candidates(
+                SourceMaterial.from_text(
+                    "a" * (MAX_LOCATE_MATCHES + 1)
+                ),
+                "a",
+            )
+
+        self.assertEqual(raised.exception.field, "locate.matches")
+        self.assertEqual(raised.exception.limit, MAX_LOCATE_MATCHES)
+        self.assertEqual(raised.exception.actual, MAX_LOCATE_MATCHES + 1)
+
+    def test_locate_before_limit_is_enforced_before_search(self):
+        with self.assertRaises(LimitExceededError) as raised:
+            locate_candidates(
+                SourceMaterial.from_text("короткий текст"),
+                "a" * (MAX_BEFORE_CODE_POINTS + 1),
+            )
+
+        self.assertEqual(raised.exception.field, "locate.before")
+        self.assertEqual(raised.exception.limit, MAX_BEFORE_CODE_POINTS)
+
+    def test_fix_text_and_expansion_limits_are_enforced(self):
+        record = dict(self.cases["fixes"][0])
+
+        oversized_before = "a" * (MAX_BEFORE_CODE_POINTS + 1)
+        record["before"] = oversized_before
+        record["after"] = ""
+        record["locator"] = {
+            **record["locator"],
+            "exact": oversized_before,
+        }
+        with self.assertRaises(LimitExceededError) as raised:
+            parse_fixes([record])
+        self.assertEqual(raised.exception.field, "fix.before")
+
+        max_before = "a" * MAX_BEFORE_CODE_POINTS
+        oversized_after = "b" * (MAX_AFTER_CODE_POINTS + 1)
+        record["before"] = max_before
+        record["after"] = oversized_after
+        record["locator"] = {
+            **record["locator"],
+            "exact": max_before,
+        }
+        with self.assertRaises(LimitExceededError) as raised:
+            parse_fixes([record])
+        self.assertEqual(raised.exception.field, "fix.after")
+
+        record["before"] = "a"
+        record["after"] = "b" * (
+            MAX_AFTER_EXPANSION_ALLOWANCE_CODE_POINTS + 2
+        )
+        record["locator"] = {
+            **record["locator"],
+            "exact": "a",
+        }
+        with self.assertRaises(LimitExceededError) as raised:
+            parse_fixes([record])
+        self.assertEqual(raised.exception.field, "fix.after.expansion")
+        self.assertEqual(
+            raised.exception.limit,
+            MAX_AFTER_EXPANSION_ALLOWANCE_CODE_POINTS + 1,
+        )
+
+    def test_parse_fixes_stops_at_first_record_over_limit(self):
+        consumed = 0
+
+        def records():
+            nonlocal consumed
+            while True:
+                consumed += 1
+                yield self.cases["fixes"][0]
+
+        with self.assertRaises(LimitExceededError) as raised:
+            parse_fixes(records())
+
+        self.assertEqual(raised.exception.field, "fixes")
+        self.assertEqual(raised.exception.limit, MAX_FIXES)
+        self.assertEqual(raised.exception.actual, MAX_FIXES + 1)
+        self.assertEqual(consumed, MAX_FIXES + 1)
+
+    def test_receipt_limit_is_checked_before_indexing(self):
+        preview = self.preview(
+            self.source,
+            self.fixes,
+            self.findings,
+            self.machine,
+            ["FIX-01"],
+        )[0]
+        too_many = tuple(preview for _ in range(MAX_RECEIPTS + 1))
+
+        with self.assertRaises(LimitExceededError) as raised:
+            approve_fixes(
+                too_many,
+                self.machine,
+                ["FIX-01"],
+                semantic_confirmed_fix_ids=["FIX-01"],
+            )
+
+        self.assertEqual(raised.exception.field, "receipts")
+        self.assertEqual(raised.exception.actual, MAX_RECEIPTS + 1)
+
+    def test_protected_span_limit_is_checked_before_scanning(self):
+        span = ProtectedSpan(0, 1, "TEST")
+        with self.assertRaises(LimitExceededError) as raised:
+            self.preview(
+                self.source,
+                self.fixes,
+                self.findings,
+                self.machine,
+                ["FIX-01"],
+                protected_spans=[span] * (MAX_PROTECTED_SPANS + 1),
+            )
+
+        self.assertEqual(raised.exception.field, "protected_spans")
+        self.assertEqual(raised.exception.actual, MAX_PROTECTED_SPANS + 1)
+
+    def test_automatic_protected_span_limit_is_bounded(self):
+        source = "intro.\n\n" + " ".join(
+            f"ENTITY{index}" for index in range(MAX_PROTECTED_SPANS + 1)
+        )
+        fix = self.make_fix(source, "intro", "intrp")
+
+        with self.assertRaises(LimitExceededError) as raised:
+            self.preview(
+                source,
+                [fix],
+                {"F-99": "OPEN"},
+                self.machine,
+            )
+
+        self.assertEqual(raised.exception.field, "protected_spans.total")
+        self.assertEqual(raised.exception.actual, MAX_PROTECTED_SPANS + 1)
+
+    def test_apply_checks_projected_result_length_before_mutation(self):
+        previews = self.preview(
+            self.source,
+            self.fixes,
+            self.findings,
+            self.machine,
+            ["FIX-01"],
+        )
+        approved = self.approve(previews)
+        projected_length = (
+            len(self.source)
+            + len(approved[0].fix.after)
+            - len(approved[0].fix.before)
+        )
+
+        with patch(
+            "safe_fix_engine.MAX_RESULT_CODE_POINTS",
+            projected_length - 1,
+        ):
+            with self.assertRaises(LimitExceededError) as raised:
+                self.apply(
+                    self.source,
+                    approved,
+                    self.findings,
+                    self.machine,
+                )
+
+        self.assertEqual(raised.exception.field, "apply.result")
+        self.assertEqual(raised.exception.limit, projected_length - 1)
+        self.assertEqual(raised.exception.actual, projected_length)
+        self.assertEqual(MAX_RESULT_CODE_POINTS, MAX_SOURCE_CODE_POINTS)
+
+    def test_banded_edit_distance_preserves_threshold_semantics(self):
+        cases = [
+            ("", "", 2, 0),
+            ("", "abc", 2, 3),
+            ("abc", "axc", 2, 1),
+            ("abc", "abcd", 2, 1),
+            ("kitten", "sitting", 3, 3),
+            ("kitten", "sitting", 2, 3),
+            ("abc", "xyz", 2, 3),
+        ]
+        for left, right, limit, expected in cases:
+            with self.subTest(left=left, right=right, limit=limit):
+                self.assertEqual(
+                    _edit_distance(left, right, limit=limit),
+                    expected,
+                )
+
+    def test_banded_edit_distance_handles_20k_near_equal_text(self):
+        left = "токен" * 4_000
+        right = left[:-1] + "ь"
+
+        self.assertEqual(_edit_distance(left, right, limit=2), 1)
+        self.assertEqual(
+            _edit_distance(left, "друго" * 4_000, limit=2),
+            3,
+        )
+
+    def test_linear_line_membership_preserves_multiline_edits(self):
+        self.assertFalse(
+            _line_token_membership_changed(
+                "первый элемент\nвторой элемент",
+                "первая элемент\nвторой элемент",
+            )
+        )
+        self.assertFalse(
+            _line_token_membership_changed(
+                "результат подтверждён\nконтекст сохранён",
+                "по отчёту результат подтверждён\nконтекст сохранён",
+            )
+        )
+        self.assertTrue(
+            _line_token_membership_changed(
+                "результат подтверждён\nконтекст сохранён",
+                "результат\nподтверждён контекст сохранён",
+            )
+        )
+
+    def test_linear_line_membership_handles_5k_repeated_tokens(self):
+        first_line = " ".join(["а"] * 2_500)
+        second_line = " ".join(["а"] * 2_500)
+        before = f"{first_line}\n{second_line}"
+        after = (
+            f"{' '.join(['а'] * 2_499)}\n"
+            f"{' '.join(['а'] * 2_501)}"
+        )
+
+        self.assertFalse(_line_token_membership_changed(before, before))
+        self.assertTrue(_line_token_membership_changed(before, after))
 
     def test_source_input_basis_cannot_change_after_preview(self):
         preview = self.preview(

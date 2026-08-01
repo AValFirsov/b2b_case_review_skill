@@ -7,14 +7,32 @@ import json
 import re
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
-from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Collection, Iterable, Mapping, Sequence
+from typing import Collection, Iterable, Iterator, Mapping, Sequence
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_STATE_MACHINE_PATH = ROOT / "references" / "safe-fix-state-machine.json"
 DISPLAY_CONTEXT_CODE_POINTS = 48
+
+# Conservative engine limits for untrusted editorial input.  The source cap is
+# deliberately well below the CLI's 5 MiB JSON envelope because a snapshot
+# repeats text in paragraph records and JSON escaping can expand it further.
+MAX_JSON_BYTES = 5 * 1024 * 1024
+MAX_SOURCE_CODE_POINTS = 250_000
+MAX_PARAGRAPHS = 10_000
+MAX_BEFORE_CODE_POINTS = 20_000
+MAX_AFTER_CODE_POINTS = 20_000
+MAX_FIXES = 200
+MAX_RECEIPTS = 200
+MAX_FINDINGS = 1_000
+MAX_PROTECTED_SPANS = 2_000
+MAX_LOCATE_MATCHES = 500
+MAX_RESULT_CODE_POINTS = MAX_SOURCE_CODE_POINTS
+MAX_RENDER_WORK_CODE_POINTS = 100_000
+MAX_DIFF_MATRIX_CELLS = 50_000
+MAX_AFTER_EXPANSION_RATIO = 4
+MAX_AFTER_EXPANSION_ALLOWANCE_CODE_POINTS = 2_048
 
 _SOURCE_VERSION_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _EXPECTED_TERMINAL_STATUSES = frozenset(
@@ -449,10 +467,14 @@ _ALLOWED_FIX_STATUSES = frozenset(
 )
 _EXPECTED_PRECONDITION_IDS = {
     "PROPOSED->PREVIEWED": ["PREVIEW-01", "PREVIEW-02"],
-    "PREVIEWED->APPROVED": ["APPROVE-01", "APPROVE-02"],
+    "PREVIEWED->APPROVED": [
+        "APPROVE-01",
+        "APPROVE-02",
+        "APPROVE-03",
+    ],
     "PREVIEWED->REJECTED": ["REJECT-01"],
     "APPROVED->APPLIED": [
-        f"APPLY-{number:02d}" for number in range(1, 11)
+        f"APPLY-{number:02d}" for number in range(1, 12)
     ],
     "APPROVED->STALE": ["STALE-01", "STALE-02"],
     "APPROVED->CONFLICT": ["CONFLICT-01", "CONFLICT-02"],
@@ -462,6 +484,37 @@ _EXPECTED_PRECONDITION_IDS = {
 
 class ValidationError(ValueError):
     """Raised when an artifact or safe-fix record violates the contract."""
+
+
+class LimitExceededError(ValidationError):
+    """Raised when untrusted input exceeds a quantitative engine limit."""
+
+    code = "LIMIT_EXCEEDED"
+
+    def __init__(
+        self,
+        field: str,
+        limit: int,
+        actual: int,
+        unit: str,
+    ) -> None:
+        self.field = field
+        self.limit = limit
+        self.actual = actual
+        self.unit = unit
+        super().__init__(
+            f"{field} exceeds limit {limit} {unit}: actual {actual}"
+        )
+
+    def to_dict(self) -> dict[str, str | int]:
+        """Return the stable machine-readable error payload."""
+        return {
+            "code": self.code,
+            "field": self.field,
+            "limit": self.limit,
+            "actual": self.actual,
+            "unit": self.unit,
+        }
 
 
 class InvalidTransitionError(ValidationError):
@@ -494,6 +547,46 @@ class ProtectedFragmentError(ValidationError):
 
 class UnsafeContentChangeError(ValidationError):
     """Raised when a supposedly safe fix introduces unsupported content."""
+
+
+def _enforce_collection_limit(
+    values: Collection[object],
+    field: str,
+    limit: int,
+    unit: str,
+) -> None:
+    actual = len(values)
+    if actual > limit:
+        raise LimitExceededError(field, limit, actual, unit)
+
+
+def _enforce_text_limit(
+    value: str,
+    field: str,
+    limit: int,
+) -> None:
+    actual = len(value)
+    if actual > limit:
+        raise LimitExceededError(
+            field,
+            limit,
+            actual,
+            "code_points",
+        )
+
+
+def _enforce_after_expansion_limit(before: str, after: str) -> None:
+    expansion_limit = max(
+        len(before) * MAX_AFTER_EXPANSION_RATIO,
+        len(before) + MAX_AFTER_EXPANSION_ALLOWANCE_CODE_POINTS,
+    )
+    if len(after) > expansion_limit:
+        raise LimitExceededError(
+            "fix.after.expansion",
+            expansion_limit,
+            len(after),
+            "code_points",
+        )
 
 
 @dataclass(frozen=True)
@@ -541,6 +634,8 @@ class SafeFixStateMachine:
     """Validated state-machine contract loaded from JSON."""
 
     schema_version: str
+    skill_release: str
+    cli_wire_schema_version: str
     initial_status: str
     terminal_statuses: frozenset[str]
     transitions: Mapping[str, frozenset[str]]
@@ -594,6 +689,11 @@ class ParagraphLocator:
             raise ValidationError("locator.paragraph must be 1-based")
         if not isinstance(exact, str) or not exact:
             raise ValidationError("locator.exact must be a non-empty string")
+        _enforce_text_limit(
+            exact,
+            "locator.exact",
+            MAX_BEFORE_CODE_POINTS,
+        )
         if "\r" in exact:
             raise ValidationError("locator.exact must use LF line endings")
         if isinstance(occurrence, bool) or not isinstance(occurrence, int):
@@ -693,6 +793,17 @@ class SafeFix:
                 "locate_binding_digest",
             )
         }
+        _enforce_text_limit(
+            values["before"],
+            "fix.before",
+            MAX_BEFORE_CODE_POINTS,
+        )
+        _enforce_text_limit(
+            values["after"],
+            "fix.after",
+            MAX_AFTER_CODE_POINTS,
+        )
+        _enforce_after_expansion_limit(values["before"], values["after"])
         locator = ParagraphLocator.from_value(data.get("locator"), values["before"])
 
         if not _SOURCE_VERSION_RE.fullmatch(values["source_version"]):
@@ -797,7 +908,7 @@ class ApplyResult:
 def load_state_machine(
     path: str | Path = DEFAULT_STATE_MACHINE_PATH,
 ) -> SafeFixStateMachine:
-    """Load and strictly validate the v1.1 state-machine JSON."""
+    """Load and strictly validate the v2.0 state-machine JSON."""
     machine_path = Path(path)
     try:
         with machine_path.open("r", encoding="utf-8", newline="") as handle:
@@ -816,12 +927,62 @@ def load_state_machine(
         raise ValidationError("State-machine JSON root must be an object")
 
     schema_version = _require_string(data, "schema_version")
+    skill_release = _require_string(data, "skill_release")
+    cli_wire_schema_version = _require_string(
+        data,
+        "cli_wire_schema_version",
+    )
     initial_status = _require_string(data, "initial_status")
     terminal_statuses = _string_set(data.get("terminal_statuses"), "terminal_statuses")
     transitions = _parse_transitions(data.get("transitions"))
 
-    if schema_version != "1.1":
-        raise ValidationError("State-machine schema_version must be 1.1")
+    if schema_version != "2.0":
+        raise ValidationError("State-machine schema_version must be 2.0")
+    if skill_release != "1.2.0":
+        raise ValidationError("State-machine skill_release must be 1.2.0")
+    if cli_wire_schema_version != "1.2.0":
+        raise ValidationError(
+            "State-machine cli_wire_schema_version must be 1.2.0"
+        )
+
+    quantitative_limits = data.get("quantitative_limits")
+    expected_quantitative_limits = {
+        "error_code": LimitExceededError.code,
+        "max_json_bytes": MAX_JSON_BYTES,
+        "max_source_code_points": MAX_SOURCE_CODE_POINTS,
+        "max_paragraphs": MAX_PARAGRAPHS,
+        "max_before_code_points": MAX_BEFORE_CODE_POINTS,
+        "max_after_code_points": MAX_AFTER_CODE_POINTS,
+        "max_fixes": MAX_FIXES,
+        "max_receipts": MAX_RECEIPTS,
+        "max_findings": MAX_FINDINGS,
+        "max_protected_spans": MAX_PROTECTED_SPANS,
+        "max_locate_matches": MAX_LOCATE_MATCHES,
+        "max_result_code_points": MAX_RESULT_CODE_POINTS,
+        "max_render_work_code_points": MAX_RENDER_WORK_CODE_POINTS,
+        "max_diff_matrix_cells": MAX_DIFF_MATRIX_CELLS,
+        "enforcement": (
+            "STREAMING_BEFORE_OUTPUT_WITH_PRE_MATERIALIZATION_WORK_CAP"
+        ),
+        "error_fields": ["code", "field", "limit", "actual", "unit"],
+    }
+    if not isinstance(quantitative_limits, Mapping) or any(
+        quantitative_limits.get(key) != expected
+        for key, expected in expected_quantitative_limits.items()
+    ):
+        raise ValidationError("quantitative_limits are incompatible")
+    expected_expansion = {
+        "ratio": MAX_AFTER_EXPANSION_RATIO,
+        "allowance_code_points": (
+            MAX_AFTER_EXPANSION_ALLOWANCE_CODE_POINTS
+        ),
+        "formula": (
+            "min(max_after_code_points, max(ratio * len(before), "
+            "len(before) + allowance_code_points))"
+        ),
+    }
+    if quantitative_limits.get("after_expansion") != expected_expansion:
+        raise ValidationError("quantitative_limits.after_expansion is incompatible")
     if initial_status != "PROPOSED":
         raise ValidationError("State-machine initial_status must be PROPOSED")
     if terminal_statuses != _EXPECTED_TERMINAL_STATUSES:
@@ -834,7 +995,9 @@ def load_state_machine(
         source: targets for source, targets in transitions.items() if targets
     }
     if non_empty_transitions != _EXPECTED_TRANSITIONS:
-        raise ValidationError("State-machine transitions do not match v1.1")
+        raise ValidationError(
+            "State-machine transitions do not match the canonical contract"
+        )
     for terminal_status in terminal_statuses:
         if transitions.get(terminal_status):
             raise ValidationError(
@@ -1136,6 +1299,8 @@ def load_state_machine(
 
     return SafeFixStateMachine(
         schema_version=schema_version,
+        skill_release=skill_release,
+        cli_wire_schema_version=cli_wire_schema_version,
         initial_status=initial_status,
         terminal_statuses=terminal_statuses,
         transitions=transitions,
@@ -1157,10 +1322,15 @@ def locate_candidates(
     source: SourceMaterial,
     before: str,
 ) -> tuple[LocationCandidate, ...]:
-    """Return every exact canonical match with an integrity binding."""
+    """Return bounded exact canonical matches with integrity bindings."""
     source_material = _validate_source_material(source)
     if not isinstance(before, str) or not before:
         raise ValidationError("before must be a non-empty string")
+    _enforce_text_limit(
+        before,
+        "locate.before",
+        MAX_BEFORE_CODE_POINTS,
+    )
     if "\r" in before:
         raise ValidationError("before must use LF line endings")
 
@@ -1177,8 +1347,16 @@ def locate_candidates(
             _exact_occurrences(paragraph_text, before),
             start=1,
         ):
+            match_count = len(candidates) + 1
+            if match_count > MAX_LOCATE_MATCHES:
+                raise LimitExceededError(
+                    "locate.matches",
+                    MAX_LOCATE_MATCHES,
+                    match_count,
+                    "matches",
+                )
             relative_end = relative_start + len(before)
-            candidate_id = f"LOC-{len(candidates) + 1:02d}"
+            candidate_id = f"LOC-{match_count:02d}"
             locator = ParagraphLocator(
                 paragraph=paragraph_number,
                 exact=before,
@@ -1214,14 +1392,14 @@ def locate_candidates(
     return tuple(candidates)
 
 
-def _exact_occurrences(text: str, exact: str) -> tuple[int, ...]:
-    matches: list[int] = []
+def _exact_occurrences(text: str, exact: str) -> Iterator[int]:
+    """Yield overlapping exact matches without materializing all offsets."""
     start = 0
     while True:
         index = text.find(exact, start)
         if index < 0:
-            return tuple(matches)
-        matches.append(index)
+            return
+        yield index
         start = index + 1
 
 
@@ -1250,9 +1428,20 @@ def _location_binding_digest(
 
 def parse_fixes(records: Iterable[Mapping[str, object]]) -> tuple[SafeFix, ...]:
     """Parse safe-fix records and reject duplicate IDs."""
-    fixes = tuple(SafeFix.from_mapping(record) for record in records)
-    _index_fixes(fixes)
-    return fixes
+    fixes: list[SafeFix] = []
+    for record in records:
+        actual = len(fixes) + 1
+        if actual > MAX_FIXES:
+            raise LimitExceededError(
+                "fixes",
+                MAX_FIXES,
+                actual,
+                "fixes",
+            )
+        fixes.append(SafeFix.from_mapping(record))
+    parsed = tuple(fixes)
+    _index_fixes(parsed)
+    return parsed
 
 
 def transition_fix(
@@ -1298,8 +1487,14 @@ def preview_fixes(
     """Resolve fixes and return integrity-checked PREVIEWED receipts."""
     source_material = _validate_source_material(source)
     source_text = source_material.text
-    _require_explicit_protected_spans(source_text, protected_spans)
     canonical_text = _canonicalize_source_text(source_text)
+    _require_explicit_protected_spans(source_text, protected_spans)
+    _enforce_collection_limit(
+        findings,
+        "findings",
+        MAX_FINDINGS,
+        "findings",
+    )
     selected = _select_fixes(fixes, requested_fix_ids)
     resolved: list[ResolvedFix] = []
     canonical_material = replace(source_material, text=canonical_text)
@@ -1365,12 +1560,24 @@ def approve_fixes(
     semantic_confirmed_fix_ids: Sequence[str] | None = None,
 ) -> tuple[ResolvedFix, ...]:
     """Approve immutable previews with separate semantic confirmation."""
+    _enforce_collection_limit(
+        previews,
+        "receipts",
+        MAX_RECEIPTS,
+        "receipts",
+    )
     if confirmed_fix_ids is None:
         raise ValidationError(
             "approve_fixes requires explicit user-confirmed FIX IDs"
         )
     if not confirmed_fix_ids:
         raise ValidationError("confirmed_fix_ids must not be empty")
+    _enforce_collection_limit(
+        confirmed_fix_ids,
+        "confirmed_fix_ids",
+        MAX_RECEIPTS,
+        "fix_ids",
+    )
     if len(confirmed_fix_ids) != len(set(confirmed_fix_ids)):
         raise ValidationError("confirmed_fix_ids must not contain duplicates")
 
@@ -1416,6 +1623,12 @@ def _semantic_confirmation_ids(
             raise ValidationError(
                 "semantic_confirmed_fix_ids must be a sequence of FIX IDs"
             )
+        _enforce_collection_limit(
+            values,
+            "semantic_confirmed_fix_ids",
+            MAX_RECEIPTS,
+            "fix_ids",
+        )
         provided = tuple(values)
         if any(not isinstance(value, str) for value in provided):
             raise ValidationError(
@@ -1474,8 +1687,14 @@ def apply_fixes(
     """Apply approved preview receipts in reverse source order."""
     source_material = _validate_source_material(source)
     source_text = source_material.text
-    _require_explicit_protected_spans(source_text, protected_spans)
     canonical_text = _canonicalize_source_text(source_text)
+    _require_explicit_protected_spans(source_text, protected_spans)
+    _enforce_collection_limit(
+        findings,
+        "findings",
+        MAX_FINDINGS,
+        "findings",
+    )
     canonical_material = replace(source_material, text=canonical_text)
     selected = _select_receipts(approvals, requested_fix_ids)
     current_version = calculate_source_version(canonical_material)
@@ -1607,6 +1826,17 @@ def apply_fixes(
             terminal[fix_id] = ("CONFLICT", "Fix overlaps another selected fix")
 
     applicable = [item for item in resolved if item.fix.id not in terminal]
+    projected_length = len(canonical_text) + sum(
+        len(item.fix.after) - (item.end - item.start)
+        for item in applicable
+    )
+    if projected_length > MAX_RESULT_CODE_POINTS:
+        raise LimitExceededError(
+            "apply.result",
+            MAX_RESULT_CODE_POINTS,
+            projected_length,
+            "code_points",
+        )
     updated_text = canonical_text
     for item in sorted(applicable, key=lambda candidate: candidate.start, reverse=True):
         updated_text = (
@@ -1670,7 +1900,13 @@ def _parse_transitions(value: object) -> dict[str, frozenset[str]]:
 def _canonicalize_source_text(source_text: str) -> str:
     if not isinstance(source_text, str):
         raise SourceFormatError("Source text must be a string")
-    return source_text.replace("\r\n", "\n").replace("\r", "\n")
+    canonical_text = source_text.replace("\r\n", "\n").replace("\r", "\n")
+    _enforce_text_limit(
+        canonical_text,
+        "source.text",
+        MAX_SOURCE_CODE_POINTS,
+    )
+    return canonical_text
 
 
 def _validate_source_material(source: object) -> SourceMaterial:
@@ -1726,6 +1962,13 @@ def _source_contract_digest(source: SourceMaterial) -> str:
 
 def paragraph_spans(source_text: str) -> tuple[tuple[int, int], ...]:
     """Return paragraphs separated only by empty LF-delimited lines."""
+    if not isinstance(source_text, str):
+        raise SourceFormatError("Source text must be a string")
+    _enforce_text_limit(
+        source_text,
+        "source.text",
+        MAX_SOURCE_CODE_POINTS,
+    )
     spans: list[tuple[int, int]] = []
     paragraph_start: int | None = None
     offset = 0
@@ -1737,6 +1980,13 @@ def paragraph_spans(source_text: str) -> tuple[tuple[int, int], ...]:
                 paragraph_end = offset
                 if source_text[paragraph_end - 1 : paragraph_end] == "\n":
                     paragraph_end -= 1
+                if len(spans) >= MAX_PARAGRAPHS:
+                    raise LimitExceededError(
+                        "source.paragraphs",
+                        MAX_PARAGRAPHS,
+                        len(spans) + 1,
+                        "paragraphs",
+                    )
                 spans.append((paragraph_start, paragraph_end))
                 paragraph_start = None
         elif paragraph_start is None:
@@ -1749,6 +1999,13 @@ def paragraph_spans(source_text: str) -> tuple[tuple[int, int], ...]:
         paragraph_end = len(source_text)
         if source_text[paragraph_end - 1 : paragraph_end] == "\n":
             paragraph_end -= 1
+        if len(spans) >= MAX_PARAGRAPHS:
+            raise LimitExceededError(
+                "source.paragraphs",
+                MAX_PARAGRAPHS,
+                len(spans) + 1,
+                "paragraphs",
+            )
         spans.append((paragraph_start, paragraph_end))
 
     return tuple(spans)
@@ -1837,41 +2094,51 @@ def _resolve_locator_span(
 
     paragraph_start, paragraph_end = paragraphs[locator.paragraph - 1]
     paragraph_text = source_text[paragraph_start:paragraph_end]
-    matches = _find_all(paragraph_text, locator.exact)
-    if not matches:
-        raise StaleFixError(f"{label} exact source fragment was not found")
-
     occurrence = locator.occurrence
+    relative_start: int | None = None
+    match_count = 0
+    for match_count, candidate_start in enumerate(
+        _exact_occurrences(paragraph_text, locator.exact),
+        start=1,
+    ):
+        if match_count > MAX_LOCATE_MATCHES:
+            raise LimitExceededError(
+                "locate.matches",
+                MAX_LOCATE_MATCHES,
+                match_count,
+                "matches",
+            )
+        if occurrence is None:
+            if match_count > 1:
+                raise FixConflictError(
+                    f"{label} locator is ambiguous: at least 2 matches"
+                )
+            relative_start = candidate_start
+        elif match_count == occurrence:
+            relative_start = candidate_start
+            break
+
+    if match_count == 0:
+        raise StaleFixError(f"{label} exact source fragment was not found")
     if occurrence is None:
-        if len(matches) != 1:
-            raise FixConflictError(
-                f"{label} locator is ambiguous: {len(matches)} matches"
-            )
-        relative_start = matches[0]
-    else:
-        if occurrence > len(matches):
-            raise StaleFixError(
-                f"{label} occurrence {occurrence} does not exist"
-            )
-        relative_start = matches[occurrence - 1]
+        assert relative_start is not None
+    elif relative_start is None:
+        raise StaleFixError(
+            f"{label} occurrence {occurrence} does not exist"
+        )
 
     start = paragraph_start + relative_start
     end = start + len(locator.exact)
     return start, end
 
 
-def _find_all(text: str, exact: str) -> tuple[int, ...]:
-    matches: list[int] = []
-    start = 0
-    while True:
-        index = text.find(exact, start)
-        if index < 0:
-            return tuple(matches)
-        matches.append(index)
-        start = index + 1
-
-
 def _index_fixes(fixes: Sequence[SafeFix]) -> dict[str, SafeFix]:
+    _enforce_collection_limit(
+        fixes,
+        "fixes",
+        MAX_FIXES,
+        "fixes",
+    )
     indexed: dict[str, SafeFix] = {}
     for fix in fixes:
         if fix.id in indexed:
@@ -1887,6 +2154,12 @@ def _select_fixes(
     indexed = _index_fixes(fixes)
     if requested_fix_ids is None:
         return tuple(fixes)
+    _enforce_collection_limit(
+        requested_fix_ids,
+        "requested_fix_ids",
+        MAX_FIXES,
+        "fix_ids",
+    )
     if len(requested_fix_ids) != len(set(requested_fix_ids)):
         raise ValidationError("Requested fix IDs must not contain duplicates")
 
@@ -1903,6 +2176,12 @@ def _select_receipts(
     receipts: Sequence[ResolvedFix],
     requested_fix_ids: Sequence[str] | None,
 ) -> tuple[ResolvedFix, ...]:
+    _enforce_collection_limit(
+        receipts,
+        "receipts",
+        MAX_RECEIPTS,
+        "receipts",
+    )
     indexed: dict[str, ResolvedFix] = {}
     for receipt in receipts:
         if not isinstance(receipt, ResolvedFix):
@@ -1913,6 +2192,12 @@ def _select_receipts(
         indexed[fix_id] = receipt
     if requested_fix_ids is None:
         return tuple(receipts)
+    _enforce_collection_limit(
+        requested_fix_ids,
+        "requested_fix_ids",
+        MAX_RECEIPTS,
+        "fix_ids",
+    )
     if len(requested_fix_ids) != len(set(requested_fix_ids)):
         raise ValidationError("Requested fix IDs must not contain duplicates")
 
@@ -2151,7 +2436,28 @@ def _validate_protected_spans(
         raise ValidationError(
             "protected_spans must be supplied after scanning protected content"
         )
-    validated: list[ProtectedSpan] = []
+    _enforce_collection_limit(
+        protected_spans,
+        "protected_spans",
+        MAX_PROTECTED_SPANS,
+        "spans",
+    )
+    unique: dict[tuple[int, int, str], ProtectedSpan] = {}
+
+    def add_span(span: ProtectedSpan) -> None:
+        key = (span.start, span.end, span.kind)
+        if key in unique:
+            return
+        actual = len(unique) + 1
+        if actual > MAX_PROTECTED_SPANS:
+            raise LimitExceededError(
+                "protected_spans.total",
+                MAX_PROTECTED_SPANS,
+                actual,
+                "spans",
+            )
+        unique[key] = span
+
     for span in protected_spans:
         if not isinstance(span, ProtectedSpan):
             raise ValidationError(
@@ -2168,11 +2474,9 @@ def _validate_protected_spans(
             raise ValidationError("protected span is outside the source text")
         if not isinstance(span.kind, str) or not span.kind.strip():
             raise ValidationError("protected span kind must be non-empty")
-        validated.append(span)
-    validated.extend(
-        ProtectedSpan(start, end, "URL")
-        for start, end, _ in _extract_urls(source_text)
-    )
+        add_span(span)
+    for start, end, _ in _extract_urls(source_text):
+        add_span(ProtectedSpan(start, end, "URL"))
     for pattern, kind in (
         (_DIRECT_QUOTE_RE, "DIRECT_QUOTE"),
         (_MULTIWORD_ENTITY_RE, "POTENTIAL_ENTITY"),
@@ -2181,14 +2485,8 @@ def _validate_protected_spans(
         (_CAMELCASE_ENTITY_RE, "POTENTIAL_ENTITY"),
         (_CODE_SPAN_RE, "CODE_OR_IDENTIFIER"),
     ):
-        validated.extend(
-            ProtectedSpan(match.start(), match.end(), kind)
-            for match in pattern.finditer(source_text)
-        )
-    unique = {
-        (span.start, span.end, span.kind): span
-        for span in validated
-    }
+        for match in pattern.finditer(source_text):
+            add_span(ProtectedSpan(match.start(), match.end(), kind))
     return tuple(
         unique[key]
         for key in sorted(unique)
@@ -2205,6 +2503,12 @@ def _require_explicit_protected_spans(
         raise ValidationError(
             "protected_spans must be supplied after scanning protected content"
         )
+    _enforce_collection_limit(
+        protected_spans,
+        "protected_spans",
+        MAX_PROTECTED_SPANS,
+        "spans",
+    )
     if "\r" in source_text and protected_spans:
         raise SourceFormatError(
             "protected span offsets must target the canonical LF source"
@@ -2312,8 +2616,7 @@ def _protected_occurrence_starts(
     return tuple(match.start() for match in pattern.finditer(text))
 
 
-def _extract_urls(text: str) -> tuple[tuple[int, int, str], ...]:
-    urls: list[tuple[int, int, str]] = []
+def _extract_urls(text: str) -> Iterator[tuple[int, int, str]]:
     for match in _URL_CANDIDATE_RE.finditer(text):
         value = match.group(0)
         while value and value[-1] in _URL_TRAILING_PUNCTUATION:
@@ -2324,8 +2627,7 @@ def _extract_urls(text: str) -> tuple[tuple[int, int, str], ...]:
         ):
             value = value[:-1]
         if value:
-            urls.append((match.start(), match.start() + len(value), value))
-    return tuple(urls)
+            yield match.start(), match.start() + len(value), value
 
 
 def _validate_content_change(
@@ -2450,32 +2752,31 @@ def _newline_run_signature(text: str) -> tuple[int, ...]:
 
 def _line_token_membership_changed(before: str, after: str) -> bool:
     """Return whether an unchanged token crossed a newline boundary."""
-    before_tokens, before_lines = _tokens_with_line_numbers(before)
-    after_tokens, after_lines = _tokens_with_line_numbers(after)
-    matcher = SequenceMatcher(
-        None,
-        before_tokens,
-        after_tokens,
-        autojunk=False,
-    )
-    return any(
-        before_lines[before_start + offset]
-        != after_lines[after_start + offset]
-        for before_start, after_start, size in matcher.get_matching_blocks()
-        for offset in range(size)
-    )
+    before_lines = before.split("\n")
+    after_lines = after.split("\n")
+    if len(before_lines) != len(after_lines):
+        return True
+
+    before_membership = _token_line_membership(before_lines)
+    after_membership = _token_line_membership(after_lines)
+    for token, original_lines in before_membership.items():
+        revised_lines = after_membership.get(token)
+        if revised_lines is None:
+            continue
+        if any(
+            original != revised
+            for original, revised in zip(original_lines, revised_lines)
+        ):
+            return True
+    return False
 
 
-def _tokens_with_line_numbers(
-    text: str,
-) -> tuple[tuple[str, ...], tuple[int, ...]]:
-    tokens: list[str] = []
-    line_numbers: list[int] = []
-    for line_number, line in enumerate(text.split("\n")):
-        line_tokens = _lexical_tokens(line)
-        tokens.extend(line_tokens)
-        line_numbers.extend([line_number] * len(line_tokens))
-    return tuple(tokens), tuple(line_numbers)
+def _token_line_membership(lines: Sequence[str]) -> dict[str, list[int]]:
+    membership: dict[str, list[int]] = {}
+    for line_number, line in enumerate(lines):
+        for token in _lexical_tokens(line):
+            membership.setdefault(token, []).append(line_number)
+    return membership
 
 
 def _validate_safety_class_change(
@@ -2739,25 +3040,40 @@ def _lexical_tokens(text: str) -> tuple[str, ...]:
 
 
 def _edit_distance(left: str, right: str, *, limit: int) -> int:
+    """Return exact distance through ``limit``, otherwise ``limit + 1``."""
+    if left == right:
+        return 0
     if abs(len(left) - len(right)) > limit:
         return limit + 1
-    previous = list(range(len(right) + 1))
+
+    exceeded = limit + 1
+    previous = {
+        right_index: right_index
+        for right_index in range(min(len(right), limit) + 1)
+    }
     for left_index, left_char in enumerate(left, start=1):
-        current = [left_index]
-        row_minimum = left_index
-        for right_index, right_char in enumerate(right, start=1):
+        band_start = max(0, left_index - limit)
+        band_end = min(len(right), left_index + limit)
+        current: dict[int, int] = {}
+        for right_index in range(band_start, band_end + 1):
+            if right_index == 0:
+                value = left_index
+                if value <= limit:
+                    current[right_index] = value
+                continue
+
             value = min(
-                current[-1] + 1,
-                previous[right_index] + 1,
-                previous[right_index - 1]
-                + (left_char != right_char),
+                current.get(right_index - 1, exceeded) + 1,
+                previous.get(right_index, exceeded) + 1,
+                previous.get(right_index - 1, exceeded)
+                + (left_char != right[right_index - 1]),
             )
-            current.append(value)
-            row_minimum = min(row_minimum, value)
-        if row_minimum > limit:
-            return limit + 1
+            if value <= limit:
+                current[right_index] = value
+        if not current:
+            return exceeded
         previous = current
-    return previous[-1]
+    return previous.get(len(right), exceeded)
 
 
 def _automatic_protected_values(text: str) -> set[str]:
@@ -2908,6 +3224,8 @@ def _resolve_finding_claim_span(
             locator,
             f"{finding_id}.claim_span",
         )
+    except LimitExceededError:
+        raise
     except (ValidationError, StaleFixError, FixConflictError) as exc:
         raise UnsafeContentChangeError(str(exc)) from exc
     exact = source_text[start:end]
@@ -3259,6 +3577,19 @@ __all__ = [
     "FixConflictError",
     "FixOutcome",
     "InvalidTransitionError",
+    "LimitExceededError",
+    "LocationCandidate",
+    "MAX_AFTER_CODE_POINTS",
+    "MAX_BEFORE_CODE_POINTS",
+    "MAX_FINDINGS",
+    "MAX_FIXES",
+    "MAX_JSON_BYTES",
+    "MAX_LOCATE_MATCHES",
+    "MAX_PARAGRAPHS",
+    "MAX_PROTECTED_SPANS",
+    "MAX_RECEIPTS",
+    "MAX_RESULT_CODE_POINTS",
+    "MAX_SOURCE_CODE_POINTS",
     "ParagraphLocator",
     "ProtectedFragmentError",
     "ProtectedSpan",
@@ -3279,6 +3610,7 @@ __all__ = [
     "approve_fixes",
     "calculate_source_version",
     "load_state_machine",
+    "locate_candidates",
     "parse_fixes",
     "paragraph_spans",
     "preview_fixes",

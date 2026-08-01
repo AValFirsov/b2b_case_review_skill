@@ -60,13 +60,19 @@ class SafeFixCliTests(unittest.TestCase):
         return json.loads(result.stderr)
 
     def make_snapshot(self, text):
-        return self.parse_success(
+        snapshot = self.parse_success(
             self.run_cli(
                 "snapshot",
                 {
                     "input_type": "TEXT",
                     "text": text,
                 },
+            )
+        )
+        return self.parse_success(
+            self.run_cli(
+                "protect",
+                {"source_snapshot": snapshot, "annotations": []},
             )
         )
 
@@ -151,7 +157,7 @@ class SafeFixCliTests(unittest.TestCase):
             "Первый.\r\n\r\nВторая\nстрока.\r\n"
         )
 
-        self.assertEqual(result["schema_version"], "1.1.2")
+        self.assertEqual(result["schema_version"], "1.2.0")
         self.assertEqual(result["input_type"], "TEXT")
         self.assertEqual(result["extraction_basis"], "USER_TEXT")
         self.assertEqual(result["index_unit"], "UNICODE_CODE_POINT")
@@ -178,6 +184,7 @@ class SafeFixCliTests(unittest.TestCase):
             ],
         )
         self.assertEqual(result["protected_spans"], [])
+        self.assertTrue(result["protection_reviewed"])
 
         repeated = self.make_snapshot(result["text"])
         self.assertEqual(repeated, result)
@@ -206,15 +213,36 @@ class SafeFixCliTests(unittest.TestCase):
             snapshot = json.loads(output_path.read_text(encoding="utf-8"))
             self.assertEqual(snapshot["text"], "Текст.")
 
-    def test_snapshot_preserves_explicit_protected_spans(self):
+    def test_protect_creates_explicit_protected_spans_from_locate(self):
         snapshot = self.parse_success(
             self.run_cli(
                 "snapshot",
                 {
                     "input_type": "TEXT",
                     "text": "Бренд ACME.",
-                    "protected_spans": [
-                        {"start": 6, "end": 10, "kind": "CONFIRMED_BRAND"}
+                },
+            )
+        )
+        candidate = self.parse_success(
+            self.run_cli(
+                "locate",
+                {"source_snapshot": snapshot, "before": "ACME"},
+            )
+        )["matches"][0]
+        snapshot = self.parse_success(
+            self.run_cli(
+                "protect",
+                {
+                    "source_snapshot": snapshot,
+                    "annotations": [
+                        {
+                            "locator": candidate["locator"],
+                            "locate_candidate_id": candidate["candidate_id"],
+                            "locate_binding_digest": candidate[
+                                "binding_digest"
+                            ],
+                            "kind": "BRAND",
+                        }
                     ],
                 },
             )
@@ -222,7 +250,7 @@ class SafeFixCliTests(unittest.TestCase):
 
         self.assertEqual(
             snapshot["protected_spans"],
-            [{"start": 6, "end": 10, "kind": "CONFIRMED_BRAND"}],
+            [{"start": 6, "end": 10, "kind": "BRAND"}],
         )
 
     def test_locate_returns_every_canonical_match_with_bound_context(self):
@@ -721,8 +749,29 @@ class SafeFixCliTests(unittest.TestCase):
                 {
                     "input_type": "TEXT",
                     "text": "😀xsecretz",
-                    "protected_spans": [
-                        {"start": 2, "end": 8, "kind": "SECRET"}
+                },
+            )
+        )
+        candidate = self.parse_success(
+            self.run_cli(
+                "locate",
+                {"source_snapshot": snapshot, "before": "secret"},
+            )
+        )["matches"][0]
+        snapshot = self.parse_success(
+            self.run_cli(
+                "protect",
+                {
+                    "source_snapshot": snapshot,
+                    "annotations": [
+                        {
+                            "locator": candidate["locator"],
+                            "locate_candidate_id": candidate["candidate_id"],
+                            "locate_binding_digest": candidate[
+                                "binding_digest"
+                            ],
+                            "kind": "CODE_OR_IDENTIFIER",
+                        }
                     ],
                 },
             )
@@ -731,7 +780,7 @@ class SafeFixCliTests(unittest.TestCase):
         self.assertEqual(snapshot["index_unit"], "UNICODE_CODE_POINT")
         self.assertEqual(
             snapshot["protected_spans"],
-            [{"start": 2, "end": 8, "kind": "SECRET"}],
+            [{"start": 2, "end": 8, "kind": "CODE_OR_IDENTIFIER"}],
         )
 
     def test_only_empty_lf_lines_split_paragraphs(self):
@@ -753,22 +802,29 @@ class SafeFixCliTests(unittest.TestCase):
 
     def test_canonical_source_snapshot_fixture_is_accepted(self):
         snapshot = json.loads(SOURCE_SNAPSHOT.read_text(encoding="utf-8"))
+        self.assertFalse(snapshot["protection_reviewed"])
+        reviewed = self.parse_success(
+            self.run_cli(
+                "protect",
+                {"source_snapshot": snapshot, "annotations": []},
+            )
+        )
 
         preview = self.parse_success(
             self.run_cli(
                 "preview",
                 {
-                    "source_snapshot": snapshot,
+                    "source_snapshot": reviewed,
                     "findings": {},
                     "fixes": [],
                 },
             )
         )
 
-        self.assertEqual(preview["source_snapshot"], snapshot)
+        self.assertEqual(preview["source_snapshot"], reviewed)
         self.assertEqual(preview["previews"], [])
 
-        noncanonical = deepcopy(snapshot)
+        noncanonical = deepcopy(reviewed)
         noncanonical["future_snapshot_field"] = True
         error = self.parse_error(
             self.run_cli(
@@ -1123,7 +1179,7 @@ class SafeFixCliTests(unittest.TestCase):
             self.run_cli("snapshot", raw_input='{"input_type":')
         )
 
-        self.assertEqual(error["schema_version"], "1.1.2")
+        self.assertEqual(error["schema_version"], "1.2.0")
         self.assertEqual(error["error"]["code"], "INVALID_JSON")
         self.assertIn("line 1", error["error"]["message"])
 

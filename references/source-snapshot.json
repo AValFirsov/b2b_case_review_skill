@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.1.2",
+  "schema_version": "1.2.0",
   "input_type": "TEXT",
   "extraction_basis": "USER_TEXT",
   "index_unit": "UNICODE_CODE_POINT",
@@ -19,5 +19,6 @@
       "text": "Второй абзац."
     }
   ],
-  "protected_spans": []
+  "protected_spans": [],
+  "protection_reviewed": false
 }
