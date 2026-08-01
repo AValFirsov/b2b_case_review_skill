@@ -9,11 +9,14 @@ SKILL = ROOT / "SKILL.md"
 SPEC = ROOT / "references" / "spec-v1.md"
 SCORING = ROOT / "references" / "scoring.md"
 REPORT = ROOT / "templates" / "report.md"
+SHORT_REPORT = ROOT / "templates" / "report-short.md"
+RUNTIME_RULES = ROOT / "references" / "runtime-review-rules.md"
 PUBLICATION_RULES = ROOT / "references" / "publication-rules.md"
 STATE_MODEL = ROOT / "references" / "state-model.json"
 READINESS_MATRIX = ROOT / "references" / "editorial-readiness-matrix.json"
 SAFE_FIX_MACHINE = ROOT / "references" / "safe-fix-state-machine.json"
 FIXTURES = ROOT / "tests" / "fixtures" / "claim-cases.json"
+SAFE_FIX_CLI = ROOT / "scripts" / "safe_fix_cli.py"
 
 
 def read(path: Path) -> str:
@@ -100,10 +103,109 @@ class SkillContractTests(unittest.TestCase):
         }
         self.assertEqual(found, expected)
 
-    def test_v1_1_has_one_review_mode(self):
+    def test_v1_1_1_has_one_review_mode(self):
         spec_text = read(SPEC)
-        self.assertIn("Версия 1.1 имеет один режим — `review`.", spec_text)
+        self.assertIn("Версия 1.1.1 имеет один режим — `review`.", spec_text)
         self.assertNotRegex(spec_text, r"(?m)^###?\s+.*(?:quick-check|recheck)")
+
+    def test_routine_review_has_a_small_mandatory_context(self):
+        skill_text = read(SKILL)
+        mandatory = skill_text.split("## Обязательные ресурсы", 1)[1].split(
+            "## Настройки по умолчанию", 1
+        )[0]
+        numbered_refs = re.findall(
+            r"(?m)^\d+\. `((?:references|templates)/[^`]+)`",
+            mandatory,
+        )
+        self.assertEqual(
+            numbered_refs,
+            [
+                "references/runtime-review-rules.md",
+                "references/evidence-rules.md",
+                "references/publication-rules.md",
+                "references/language-rules.md",
+                "templates/report-short.md",
+            ],
+        )
+        self.assertIn(
+            "Не загружай в контекст формальные JSON-контракты",
+            mandatory,
+        )
+        self.assertIn("runtime-скриптов и", mandatory)
+        self.assertIn("валидатора", mandatory)
+
+    def test_safe_fix_runtime_is_mandatory_and_not_simulated(self):
+        skill_text = read(SKILL)
+        self.assertTrue(SAFE_FIX_CLI.is_file())
+        self.assertIn(
+            "обязательно\nвызывай `scripts/safe_fix_cli.py`",
+            skill_text,
+        )
+        for command in ("snapshot", "preview", "approve", "apply"):
+            self.assertIn(
+                f"python3 scripts/safe_fix_cli.py {command}",
+                skill_text,
+            )
+        self.assertIn(
+            "Не имитируй fingerprint, source snapshot,\nлокаторы",
+            skill_text,
+        )
+        self.assertRegex(
+            read(ROOT / "README.md"),
+            r"не\s+применяет правку обычным рерайтом",
+        )
+
+    def test_deterministic_and_semantic_fixes_are_separate(self):
+        skill_text = read(SKILL)
+        runtime_rules = read(RUNTIME_RULES)
+        for fix_class in (
+            "TYPOGRAPHY_ONLY",
+            "REMOVE_UNSUPPORTED_PART",
+            "REMOVE_UNSUPPORTED_CLAIM",
+        ):
+            self.assertIn(fix_class, skill_text)
+        for fix_class in (
+            "LANGUAGE_UNAMBIGUOUS",
+            "ADD_EXISTING_ATTRIBUTION",
+            "WEAKEN_TO_SUPPORTED",
+        ):
+            self.assertIn(fix_class, skill_text)
+        self.assertIn(
+            "Не называй эти три класса детерминированно безопасными",
+            skill_text,
+        )
+        self.assertIn(
+            "не помещай их в список детерминированно доступных правок",
+            runtime_rules.lower(),
+        )
+        self.assertIn(
+            "Служебную инструкцию",
+            runtime_rules,
+        )
+        self.assertIn(
+            "finding о доказательности",
+            runtime_rules,
+        )
+
+    def test_short_report_is_default_and_hides_runtime_locators(self):
+        short = read(SHORT_REPORT)
+        headings = re.findall(r"(?m)^## (.+)$", short)
+        self.assertEqual(
+            headings,
+            [
+                "Краткое решение",
+                "Главные проблемы",
+                "Вопросы ответственным",
+                "Правки, доступные для предпросмотра",
+                "Редакторские предложения, требующие проверки смысла или данных",
+                "Что уже хорошо",
+            ],
+        )
+        self.assertIn("3–7", short)
+        self.assertNotRegex(short, r"sha256:[0-9a-f]{64}")
+        self.assertNotRegex(short, r"paragraph-\d+")
+        self.assertNotIn("Версия и место", short)
+        self.assertIn("Полный десятираздельный аудит доступен по запросу", short)
 
     def test_skill_treats_case_material_as_untrusted_input(self):
         skill_text = read(SKILL)
@@ -120,6 +222,28 @@ class SkillContractTests(unittest.TestCase):
         workflow = read(ROOT / ".github" / "workflows" / "validate.yml")
         self.assertIn("не входят в обязательный офлайн-CI", eval_readme)
         self.assertNotIn("evals/", workflow)
+
+    def test_reproducible_eval_run_keeps_full_artifacts(self):
+        run = ROOT / "evals" / "runs" / "eval-13-runtime-preview"
+        required = {
+            "input.md",
+            "actual-output.md",
+            "expected.md",
+            "adjudication.md",
+            "model-info.md",
+        }
+
+        self.assertEqual(
+            {path.name for path in run.iterdir() if path.is_file()},
+            required,
+        )
+        for filename in required:
+            with self.subTest(filename=filename):
+                self.assertGreater(len(read(run / filename).strip()), 100)
+        self.assertIn(
+            "не заменяет пилот на реальных материалах",
+            read(run / "adjudication.md"),
+        )
 
     def test_claim_support_statuses_are_exact(self):
         state_model = json.loads(read(STATE_MODEL))
@@ -145,6 +269,13 @@ class SkillContractTests(unittest.TestCase):
         report = read(REPORT)
         self.assertIn("## Предлагаю внести правки", report)
         self.assertIn("## Предлагаю следующий шаг", report)
+        self.assertTrue(report.startswith("# Приложение: полный аудит"))
+        self.assertIn("### Правки, которые можно внести после подтверждения", report)
+        self.assertIn(
+            "### Редакторские предложения, требующие проверки смысла или данных",
+            report,
+        )
+        self.assertNotRegex(report, r"<sha256[^>]*paragraph-N>")
 
     def test_report_has_source_registry_but_no_page_audit(self):
         report_text = read(REPORT)
@@ -204,6 +335,16 @@ class SkillContractTests(unittest.TestCase):
         )
         self.assertIn("### Рекомендации", example)
         self.assertNotIn("### Предложения", example)
+        self.assertIn("# Приложение: полный десятираздельный аудит", example)
+        self.assertIn("## Главные проблемы", example)
+        self.assertIn("## Правки, доступные для предпросмотра", example)
+        self.assertIn(
+            "## Редакторские предложения, требующие проверки смысла или данных",
+            example,
+        )
+        self.assertNotRegex(example, r"sha256:[0-9a-f]{64}")
+        self.assertNotRegex(example, r"paragraph-\d+")
+        self.assertIn("FIX-04", example)
 
     def test_control_example_score_is_reproducible(self):
         example = read(ROOT / "examples" / "shop-global-review.md")

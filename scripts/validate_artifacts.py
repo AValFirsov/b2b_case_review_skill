@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the deterministic repository artifacts for b2b-case-review v1.1.
+"""Validate the deterministic repository artifacts for b2b-case-review v1.1.1.
 
 The validator deliberately covers only versioned repository artifacts and
 structured test fixtures. It does not claim to validate arbitrary free-form
@@ -43,6 +43,12 @@ REQUIRED_NEGATIVE_SAFE_FIX_SCENARIOS = {
     "APPLY_WITHOUT_PREVIEW",
     "STALE_SOURCE",
     "OVERLAPPING_FIXES",
+}
+
+SEMANTIC_CONFIRMATION_SAFETY_CLASSES = {
+    "ADD_EXISTING_ATTRIBUTION",
+    "LANGUAGE_UNAMBIGUOUS",
+    "WEAKEN_TO_SUPPORTED",
 }
 
 REQUIRED_NAMESPACE_CODES: dict[str, set[str]] = {
@@ -857,7 +863,8 @@ def validate_safe_fix_machine(
         ]
         and protected_policy.get("normalized_kinds")
         == {"CONFIRMED_QUANTITY": "PRESERVE_NORMALIZED_VALUE"}
-        and protected_policy.get("coordinate_space") == "CANONICAL_LF_TEXT",
+        and protected_policy.get("coordinate_space") == "CANONICAL_LF_TEXT"
+        and protected_policy.get("index_unit") == "UNICODE_CODE_POINT",
         "safe-fix protected span policy is incomplete",
     )
     overlap_policy = protected_policy.get("overlap_policy")
@@ -1857,7 +1864,10 @@ def validate_control_example(text: str) -> None:
         "open_gates": (
             r"(?mi)^-\s*открытых вопросов ответственным:\s*(\d+);"
         ),
-        "safe_fixes": r"(?mi)^-\s*безопасных правок:\s*(\d+)\.?",
+        "safe_fixes": (
+            r"(?mi)^-\s*правок, доступных для "
+            r"CLI-предпросмотра:\s*(\d+)\.?"
+        ),
     }
     short_counts: dict[str, int] = {}
     for key, pattern in counter_patterns.items():
@@ -1882,9 +1892,16 @@ def validate_control_example(text: str) -> None:
         for line in text.splitlines()
         if re.match(r"^\|\s*GATE-\d+\s*\|", line)
     ]
-    fix_rows = [
+    deterministic_fix_section = text.split(
+        "### Правки, которые можно внести после подтверждения",
+        1,
+    )[1].split(
+        "### Редакторские предложения, требующие проверки смысла или данных",
+        1,
+    )[0]
+    deterministic_fix_rows = [
         line
-        for line in text.splitlines()
+        for line in deterministic_fix_section.splitlines()
         if re.match(r"^\|\s*FIX-\d+\s*\|", line)
     ]
     full_counts = {
@@ -1904,18 +1921,7 @@ def validate_control_example(text: str) -> None:
             for card in finding_cards
         ),
         "open_gates": sum("Открыт" in row for row in gate_rows),
-        "safe_fixes": sum(
-            "Можно внести после подтверждения" in row
-            and any(
-                status in row
-                for status in (
-                    "Предложена",
-                    "Показана в предпросмотре",
-                    "Подтверждена",
-                )
-            )
-            for row in fix_rows
-        ),
+        "safe_fixes": len(deterministic_fix_rows),
     }
     _require(
         short_counts == full_counts,
@@ -2217,6 +2223,12 @@ def execute_negative_safe_fix_case(case: Mapping[str, Any]) -> None:
                 previews,
                 machine,
                 [receipt.fix.id for receipt in previews],
+                semantic_confirmed_fix_ids=[
+                    receipt.fix.id
+                    for receipt in previews
+                    if receipt.fix.safety_class
+                    in SEMANTIC_CONFIRMATION_SAFETY_CLASSES
+                ],
             )
             result = safe_fix_runtime.apply_fixes(
                 safe_fix_runtime.SourceMaterial.from_text(
@@ -2246,6 +2258,12 @@ def execute_negative_safe_fix_case(case: Mapping[str, Any]) -> None:
                         previews,
                         machine,
                         [preview.fix.id for preview in previews],
+                        semantic_confirmed_fix_ids=[
+                            preview.fix.id
+                            for preview in previews
+                            if preview.fix.safety_class
+                            in SEMANTIC_CONFIRMATION_SAFETY_CLASSES
+                        ],
                     )
                 )
             approvals = tuple(approved_receipts)

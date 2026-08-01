@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.1.1",
+  "input_type": "TEXT",
+  "extraction_basis": "USER_TEXT",
+  "index_unit": "UNICODE_CODE_POINT",
+  "source_version": "sha256:71b4d51c867e7aa1349a3edc2763138eced26df92a4632a0c040b0cfe9fd22de",
+  "text": "Первый абзац.\n\nВторой абзац.",
+  "paragraphs": [
+    {
+      "id": "paragraph-1",
+      "start": 0,
+      "end": 13,
+      "text": "Первый абзац."
+    },
+    {
+      "id": "paragraph-2",
+      "start": 15,
+      "end": 28,
+      "text": "Второй абзац."
+    }
+  ],
+  "protected_spans": []
+}

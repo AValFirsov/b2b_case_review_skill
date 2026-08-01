@@ -45,7 +45,7 @@
       {
         "id": "APPROVE-01",
         "label_ru": "Получено явное подтверждение пользователя",
-        "description_ru": "Пользователь явно подтвердил конкретный FIX-ID после предпросмотра."
+        "description_ru": "Пользователь явно подтвердил конкретный FIX-ID после предпросмотра; для редакторского класса отдельно подтвердил смысл правки."
       },
       {
         "id": "APPROVE-02",
@@ -69,7 +69,7 @@
       {
         "id": "APPLY-02",
         "label_ru": "Правка применима",
-        "description_ru": "eligibility равно SAFE; значения NEEDS_DATA, NEEDS_DECISION и UNSAFE запрещают применение."
+        "description_ru": "Детерминированная правка имеет eligibility SAFE. Редакторская правка сохраняет NEEDS_DECISION и применима только с отдельным смысловым подтверждением, связанным с чеком предпросмотра. NEEDS_DATA и UNSAFE запрещают применение."
       },
       {
         "id": "APPLY-03",
@@ -237,6 +237,7 @@
       "CONFIRMED_QUANTITY": "PRESERVE_NORMALIZED_VALUE"
     },
     "coordinate_space": "CANONICAL_LF_TEXT",
+    "index_unit": "UNICODE_CODE_POINT",
     "overlap_policy": {
       "partial_overlap": "REJECT",
       "fully_contained": "PRESERVE_EXACT_TEXT_ORDER",
@@ -244,7 +245,7 @@
     }
   },
   "preview_receipt_policy": {
-    "label_ru": "Неизменяемый чек предпросмотра",
+    "label_ru": "Чек целостности предпросмотра",
     "description_ru": "Подтверждение и применение принимают только карточки из предпросмотра с совпадающими хешами payload, абсолютных диапазонов, границы утверждения, типа входа и манифеста защищённых фрагментов.",
     "hash_algorithm": "SHA-256",
     "approval_input": "PREVIEW_RECEIPT_ONLY",
@@ -291,6 +292,27 @@
     "paragraph_boundary_policy": "PRESERVE_NEWLINE_RUN_STRUCTURE",
     "language_unambiguous_policy": "NO_LEXICAL_ADDITION_AND_MAX_EDIT_DISTANCE_2",
     "unknown_semantic_change": "REQUIRE_EXPLICIT_PREVIEW_AND_DECLARED_SUPPORT"
+  },
+  "semantic_confirmation_policy": {
+    "label_ru": "Отдельное смысловое подтверждение",
+    "description_ru": "Движок детерминированно доказывает применимость только типографики и удаления неподтверждённого содержания. Языковая правка, добавление существующей атрибуции и ослабление утверждения остаются редакторскими предложениями и требуют отдельного подтверждения смысла.",
+    "deterministic_safety_classes": [
+      "REMOVE_UNSUPPORTED_CLAIM",
+      "REMOVE_UNSUPPORTED_PART",
+      "TYPOGRAPHY_ONLY"
+    ],
+    "editorial_safety_classes": [
+      "ADD_EXISTING_ATTRIBUTION",
+      "LANGUAGE_UNAMBIGUOUS",
+      "WEAKEN_TO_SUPPORTED"
+    ],
+    "preview_eligibility": "NEEDS_DECISION",
+    "legacy_safe_input": "DOWNGRADE_TO_NEEDS_DECISION",
+    "approval_confirmation": "EXPLICIT_SEMANTIC_CONFIRMED_FIX_ID_LIST",
+    "receipt_binding": true,
+    "application_requires_confirmation": true,
+    "supported_replacement_field": "finding.supported_replacement",
+    "attribution_source_policy": "ONE_CONTIGUOUS_ADDED_TOKEN_RUN_PRESENT_IN_SOURCE"
   },
   "artifact_id": "safe-fix-state-machine",
   "label_ru": "Автомат безопасных правок",
