@@ -194,7 +194,7 @@ class SafeFixEngineTests(unittest.TestCase):
 
     def test_state_machine_contract_loads(self):
         self.assertEqual(self.machine.schema_version, "2.0")
-        self.assertEqual(self.machine.skill_release, "1.2.0")
+        self.assertEqual(self.machine.skill_release, "1.3.0")
         self.assertEqual(self.machine.cli_wire_schema_version, "1.2.0")
         self.assertEqual(self.machine.initial_status, "PROPOSED")
         self.assertEqual(

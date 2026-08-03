@@ -11,7 +11,6 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from validate_artifacts import (  # noqa: E402
     ArtifactValidationError,
     apply_operations,
-    determine_approval_status,
     determine_content_status,
     expected_editorial_readiness,
     load_json,
@@ -52,8 +51,43 @@ class CanonicalArtifactTests(unittest.TestCase):
 
     def test_state_model_is_valid(self):
         validate_state_model(self.state_model)
-        self.assertEqual(self.state_model["schema_version"], "1.1")
-        self.assertGreaterEqual(len(self.state_model["namespaces"]), 25)
+        self.assertEqual(self.state_model["schema_version"], "2.0")
+        self.assertEqual(self.state_model["skill_release"], "1.3.0")
+        self.assertGreaterEqual(len(self.state_model["namespaces"]), 24)
+
+    def test_editorial_approval_namespaces_are_removed(self):
+        namespaces = self.state_model["namespaces"]
+        self.assertNotIn("approval_status", namespaces)
+        self.assertNotIn(
+            "APPROVALS",
+            namespaces["finding_category"]["values"],
+        )
+
+    def test_removed_approval_namespace_and_category_are_rejected(self):
+        mutated = copy.deepcopy(self.state_model)
+        mutated["namespaces"]["approval_status"] = {
+            "label_ru": "Статус согласований",
+            "description_ru": "Устаревший контур.",
+            "values": {},
+        }
+        with self.assertRaisesRegex(
+            ArtifactValidationError,
+            "must match the canonical schema exactly",
+        ):
+            validate_state_model(mutated)
+
+        mutated = copy.deepcopy(self.state_model)
+        mutated["namespaces"]["finding_category"]["values"][
+            "APPROVALS"
+        ] = {
+            "label_ru": "Согласования",
+            "description_ru": "Устаревшая категория.",
+        }
+        with self.assertRaisesRegex(
+            ArtifactValidationError,
+            "finding_category has unexpected codes",
+        ):
+            validate_state_model(mutated)
 
     def test_same_code_can_exist_in_multiple_namespaces(self):
         namespaces = self.state_model["namespaces"]
@@ -80,7 +114,7 @@ class CanonicalArtifactTests(unittest.TestCase):
                 self.readiness_matrix,
             )
 
-    def test_readiness_matrix_has_all_sixteen_combinations(self):
+    def test_readiness_matrix_has_all_eight_combinations(self):
         validate_readiness_matrix(self.readiness_matrix, self.state_model)
         self.assertEqual(
             self.readiness_matrix["evaluation_policy"]["rule_selection"],
@@ -92,30 +126,35 @@ class CanonicalArtifactTests(unittest.TestCase):
         )
         rows = self.readiness_matrix["matrix"]
         pairs = {
-            (row["content_status"], row["approval_status"]) for row in rows
+            (row["content_status"], row["has_open_blocking_gate"])
+            for row in rows
         }
-        self.assertEqual(len(rows), 16)
-        self.assertEqual(len(pairs), 16)
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(len(pairs), 8)
 
     def test_readiness_input_contract_is_enforced(self):
-        approval_contract = self.readiness_matrix["input_contract"][
-            "fields"
-        ]["approvals"]
+        gate_contract = self.readiness_matrix["input_contract"]["fields"][
+            "gates"
+        ]
         self.assertEqual(
-            approval_contract["item_required_fields"],
-            ["id", "subject", "owner", "confirmed", "basis"],
+            gate_contract["item_required_fields"],
+            ["reason", "status", "blocks_readiness"],
         )
         self.assertEqual(
-            approval_contract["non_empty_text_fields"],
-            ["subject", "owner", "basis"],
+            gate_contract["reason_namespace"],
+            "gate_reason",
+        )
+        self.assertEqual(
+            gate_contract["status_namespace"],
+            "gate_status",
         )
         mutated = copy.deepcopy(self.readiness_matrix)
-        mutated["input_contract"]["fields"]["approvals"][
-            "confirmed_type"
+        mutated["input_contract"]["fields"]["gates"][
+            "blocks_readiness_type"
         ] = "STRING"
         with self.assertRaisesRegex(
             ArtifactValidationError,
-            "approval registry contract",
+            "readiness gate contract",
         ):
             validate_readiness_matrix(mutated, self.state_model)
 
@@ -148,18 +187,15 @@ class CanonicalArtifactTests(unittest.TestCase):
             mandatory_criteria_not_assessed=1,
         )
         self.assertEqual(content_status, "BLOCKED_BY_INPUT")
-        for approval_status in (
-            "NOT_PROVIDED",
-            "NOT_REQUIRED",
-            "CONFIRMED",
-            "DECISION_REQUIRED",
-        ):
-            with self.subTest(approval_status=approval_status):
+        for has_open_blocking_gate in (False, True):
+            with self.subTest(
+                has_open_blocking_gate=has_open_blocking_gate
+            ):
                 self.assertEqual(
                     matrix_readiness(
                         self.readiness_matrix,
                         content_status,
-                        approval_status,
+                        has_open_blocking_gate,
                     ),
                     "UNKNOWN",
                 )
@@ -182,72 +218,53 @@ class CanonicalArtifactTests(unittest.TestCase):
             "READY",
         )
 
-    def test_ready_content_without_approval_is_conditional(self):
-        self.assertEqual(
-            matrix_readiness(
-                self.readiness_matrix,
-                "READY",
-                "NOT_PROVIDED",
-            ),
-            "CONDITIONAL",
-        )
-        blocking_gate = {
-            "status": "OPEN",
-            "blocks_readiness": True,
-        }
-        approval_status = determine_approval_status(
-            [blocking_gate],
-            user_declared_approvals_not_required=False,
-            approvals=[{"id": "APR-01", "confirmed": True}],
-        )
-        self.assertEqual(approval_status, "DECISION_REQUIRED")
-        self.assertEqual(
-            matrix_readiness(
-                self.readiness_matrix,
-                "READY",
-                approval_status,
-            ),
-            "CONDITIONAL",
-        )
-
-    def test_confirmed_requires_non_empty_approval_inventory(self):
-        self.assertEqual(
-            determine_approval_status(
-                [],
-                user_declared_approvals_not_required=False,
-                approvals=[],
-            ),
-            "NOT_PROVIDED",
-        )
-        self.assertEqual(
-            determine_approval_status(
-                [],
-                user_declared_approvals_not_required=False,
-                approvals=[
-                    {"id": "APR-01", "confirmed": True},
-                    {"id": "APR-02", "confirmed": True},
-                ],
-            ),
-            "CONFIRMED",
-        )
-
-    def test_ready_content_with_resolved_approvals_is_ready(self):
-        for approval_status in ("CONFIRMED", "NOT_REQUIRED"):
-            with self.subTest(approval_status=approval_status):
+    def test_ready_content_without_blocking_gate_is_ready(self):
+        for content_status in ("READY", "READY_WITH_NOTES"):
+            with self.subTest(content_status=content_status):
                 self.assertEqual(
                     expected_editorial_readiness(
-                        "READY_WITH_NOTES",
-                        approval_status,
+                        content_status,
+                        False,
                     ),
                     "READY",
                 )
                 self.assertEqual(
                     matrix_readiness(
                         self.readiness_matrix,
-                        "READY_WITH_NOTES",
-                        approval_status,
+                        content_status,
+                        False,
                     ),
                     "READY",
+                )
+
+    def test_ready_content_with_open_blocking_gate_is_conditional(self):
+        for content_status in ("READY", "READY_WITH_NOTES"):
+            with self.subTest(content_status=content_status):
+                self.assertEqual(
+                    expected_editorial_readiness(content_status, True),
+                    "CONDITIONAL",
+                )
+                self.assertEqual(
+                    matrix_readiness(
+                        self.readiness_matrix,
+                        content_status,
+                        True,
+                    ),
+                    "CONDITIONAL",
+                )
+
+    def test_revision_required_ignores_blocking_gate_state(self):
+        for has_open_blocking_gate in (False, True):
+            with self.subTest(
+                has_open_blocking_gate=has_open_blocking_gate
+            ):
+                self.assertEqual(
+                    matrix_readiness(
+                        self.readiness_matrix,
+                        "REVISION_REQUIRED",
+                        has_open_blocking_gate,
+                    ),
+                    "NOT_READY",
                 )
 
     def test_safe_fix_machine_is_preview_first(self):
@@ -312,6 +329,7 @@ class FixtureAndRepositoryTests(unittest.TestCase):
     def test_gate_requires_question_confirmation_and_consistent_note(self):
         base_gate = {
             "id": "GATE-01",
+            "reason": "SEMANTIC_CHOICE",
             "question": "Можно ли закрыть вопрос?",
             "owner": "EDITOR",
             "status": "OPEN",
@@ -377,23 +395,20 @@ class FixtureAndRepositoryTests(unittest.TestCase):
                 self.readiness_matrix,
             )
 
-    def test_approval_card_requires_complete_inventory_fields(self):
-        approval = {
-            "id": "APR-01",
-            "subject": "Результаты кейса",
-            "owner": "Клиент",
-            "confirmed": True,
-            "basis": "Письмо клиента от 01.07.2026",
+    def test_legacy_editorial_approval_fields_are_rejected(self):
+        legacy_fields = {
+            "user_declared_approvals_not_required": False,
+            "approvals": [],
+            "mandatory_approvals_total": 0,
+            "mandatory_approvals_confirmed": 0,
         }
-        for field in ("subject", "owner", "basis"):
+        for field, value in legacy_fields.items():
             with self.subTest(field=field):
                 audit = copy.deepcopy(self.valid_audit)
-                incomplete = copy.deepcopy(approval)
-                incomplete[field] = ""
-                audit["approvals"] = [incomplete]
+                audit[field] = value
                 with self.assertRaisesRegex(
                     ArtifactValidationError,
-                    rf"approvals\[0\]\.{field} must be a non-empty string",
+                    rf"audit\.{field} is obsolete",
                 ):
                     validate_audit_fixture(
                         audit,
@@ -401,26 +416,78 @@ class FixtureAndRepositoryTests(unittest.TestCase):
                         self.readiness_matrix,
                     )
 
-    def test_confirmed_audit_has_real_matching_approval_cards(self):
+    def test_legacy_summary_approval_status_is_rejected(self):
         audit = copy.deepcopy(self.valid_audit)
-        audit["approvals"] = [
+        audit["summary"]["approval_status"] = "CONFIRMED"
+        with self.assertRaisesRegex(
+            ArtifactValidationError,
+            "summary.approval_status is obsolete",
+        ):
+            validate_audit_fixture(
+                audit,
+                self.state_model,
+                self.readiness_matrix,
+            )
+
+    def test_prepublication_approval_gate_is_rejected(self):
+        forbidden_questions = (
+            "Получено ли согласование клиента?",
+            "Есть ли разрешение клиента на публикацию?",
+            "Дал ли клиент добро на размещение?",
+            "Можно ли публиковать материал?",
+            "Есть ли у клиента возражения против выхода материала?",
+            "Готов ли клиент выпускать материал в свет?",
+        )
+        for question in forbidden_questions:
+            with self.subTest(question=question):
+                audit = copy.deepcopy(self.valid_audit)
+                audit["gates"] = [
+                    {
+                        "id": "GATE-01",
+                        "reason": "SEMANTIC_CHOICE",
+                        "question": question,
+                        "owner": "EDITOR",
+                        "status": "OPEN",
+                        "blocks_readiness": False,
+                        "related_findings": [],
+                        "required_confirmation": "Письмо клиента",
+                        "resolution_note": None,
+                    }
+                ]
+                with self.assertRaisesRegex(
+                    ArtifactValidationError,
+                    "cannot represent a prepublication approval",
+                ):
+                    validate_audit_fixture(
+                        audit,
+                        self.state_model,
+                        self.readiness_matrix,
+                    )
+
+    def test_blocking_gate_requires_related_content_finding(self):
+        audit = copy.deepcopy(self.valid_audit)
+        audit["gates"] = [
             {
-                "id": "APR-01",
-                "subject": "Результаты кейса",
-                "owner": "Клиент",
-                "confirmed": True,
-                "basis": "Письмо клиента от 01.07.2026",
+                "id": "GATE-01",
+                "reason": "MISSING_DATA",
+                "question": "Какой период использован в расчёте?",
+                "owner": "DATA_OWNER",
+                "status": "OPEN",
+                "blocks_readiness": True,
+                "related_findings": [],
+                "required_confirmation": "Период расчёта",
+                "resolution_note": None,
             }
         ]
-        audit["mandatory_approvals_total"] = 1
-        audit["mandatory_approvals_confirmed"] = 1
-        audit["summary"]["approval_status"] = "CONFIRMED"
-        audit["summary"]["editorial_readiness"] = "READY"
-        validate_audit_fixture(
-            audit,
-            self.state_model,
-            self.readiness_matrix,
-        )
+        with self.assertRaisesRegex(
+            ArtifactValidationError,
+            "blocking content gate requires at least one related finding",
+        ):
+            validate_audit_fixture(
+                audit,
+                self.state_model,
+                self.readiness_matrix,
+            )
 
     def test_allowed_exception_requires_resolved_editor_gate(self):
         audit = copy.deepcopy(self.valid_audit)
@@ -437,6 +504,7 @@ class FixtureAndRepositoryTests(unittest.TestCase):
         audit["gates"] = [
             {
                 "id": "GATE-01",
+                "reason": "CONTENT_EXCEPTION",
                 "question": "Принять обоснованное отклонение от ориентира?",
                 "owner": "EDITOR",
                 "status": "RESOLVED",

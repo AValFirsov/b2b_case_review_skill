@@ -6,7 +6,6 @@
     "evidence": "Источник сообщает, что рекомендации формируются за одну-две минуты.",
     "expected_support": "SUPPORTED_IN_PACKAGE",
     "expected_content_status": "READY",
-    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Совпадают объект, метрика и абсолютное значение."
   },
   {
@@ -16,7 +15,6 @@
     "evidence": "Источник сообщает только конечное время: одна-две минуты.",
     "expected_support": "PARTIALLY_SUPPORTED_IN_PACKAGE",
     "expected_content_status": "REVISION_REQUIRED",
-    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Конечное значение подтверждено, исходная база и факт сокращения — нет."
   },
   {
@@ -26,7 +24,6 @@
     "evidence": "Источник подтверждает аудиторию 150 тысяч посетителей, но не содержит SLA, логов или числа ошибок.",
     "expected_support": "PARTIALLY_SUPPORTED_IN_PACKAGE",
     "expected_content_status": "REVISION_REQUIRED",
-    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Масштаб нагрузки не подтверждает отсутствие сбоев."
   },
   {
@@ -36,7 +33,6 @@
     "evidence": "Связана только официальная страница с возможностями продукта; факт использования и результат клиента не описаны.",
     "expected_support": "NOT_SUPPORTED_IN_PACKAGE",
     "expected_content_status": "REVISION_REQUIRED",
-    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Документация продукта не доказывает внедрение и бизнес-результат."
   },
   {
@@ -46,7 +42,6 @@
     "evidence": "В кейсе описан один проект без исследования рынка.",
     "expected_support": "NOT_SUPPORTED_IN_PACKAGE",
     "expected_content_status": "REVISION_REQUIRED",
-    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Один кейс не подтверждает массовый тренд."
   },
   {
@@ -56,7 +51,6 @@
     "evidence": "Явная публичная ссылка из кейса возвращает 404.",
     "expected_support": "NOT_SUPPORTED_IN_PACKAGE",
     "expected_content_status": "REVISION_REQUIRED",
-    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Неработающая публичная ссылка — дефект контента, а не физическая блокировка входа."
   },
   {
@@ -66,18 +60,16 @@
     "evidence": "Критический связанный документ требует доступ, которого у проверяющего нет.",
     "expected_support": null,
     "expected_content_status": "BLOCKED_BY_INPUT",
-    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Физически недоступный обязательный источник не оценивается как ложное доказательство."
   },
   {
-    "id": "missing_approval_does_not_block_review",
+    "id": "editor_handoff_needs_no_approval_check",
     "input_status": "COMPLETE",
     "claim": "Компания внедрила решение.",
     "evidence": "Факт подробно описан в связанном кейсе поставщика с названным клиентом и проектом.",
     "expected_support": "SUPPORTED_IN_PACKAGE",
     "expected_content_status": "READY",
-    "expected_approval_status": "NOT_PROVIDED",
-    "reason": "Отсутствие сведений о согласовании не мешает содержательной проверке."
+    "reason": "Согласования считаются предусловием редакторской передачи и не входят в содержательную проверку."
   },
   {
     "id": "bare_claim_inside_case",
@@ -86,7 +78,6 @@
     "evidence": "Та же фраза повторена в лиде и основном тексте без данных, методики, цитаты или ссылки.",
     "expected_support": "NOT_SUPPORTED_IN_PACKAGE",
     "expected_content_status": "REVISION_REQUIRED",
-    "expected_approval_status": "NOT_PROVIDED",
     "reason": "Повторение утверждения внутри кейса не является доказательством."
   }
 ]
