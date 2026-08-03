@@ -103,9 +103,9 @@ class SkillContractTests(unittest.TestCase):
         }
         self.assertEqual(found, expected)
 
-    def test_v1_1_2_has_one_review_mode(self):
+    def test_v1_2_0_has_one_review_mode(self):
         spec_text = read(SPEC)
-        self.assertIn("Версия 1.1.2 имеет один режим — `review`.", spec_text)
+        self.assertIn("Версия 1.2.0 имеет один режим — `review`.", spec_text)
         self.assertNotRegex(spec_text, r"(?m)^###?\s+.*(?:quick-check|recheck)")
 
     def test_routine_review_has_a_small_mandatory_context(self):
@@ -141,21 +141,36 @@ class SkillContractTests(unittest.TestCase):
             "обязательно\nвызывай `scripts/safe_fix_cli.py`",
             skill_text,
         )
-        for command in ("snapshot", "locate", "preview", "approve", "apply"):
+        for command in (
+            "session-init",
+            "snapshot",
+            "locate",
+            "protect",
+            "preview",
+            "render-preview",
+            "session-status",
+            "approve",
+            "apply",
+            "session-cleanup",
+        ):
             self.assertIn(
                 f'python3 "$SAFE_FIX_CLI" {command}',
                 skill_text,
             )
-        self.assertIn('RUNTIME_DIR="$(mktemp -d)"', skill_text)
-        self.assertIn('chmod 700 "$RUNTIME_DIR"', skill_text)
         self.assertIn('SAFE_FIX_CLI="$SKILL_DIR/scripts/safe_fix_cli.py"', skill_text)
+        self.assertNotIn("trap 'rm -rf", skill_text)
         self.assertIn(
             "Не имитируй fingerprint, source snapshot,\nлокаторы",
             skill_text,
         )
+        readme = read(ROOT / "README.md")
         self.assertRegex(
-            read(ROOT / "README.md"),
+            readme,
             r"не\s+применяет правку обычным рерайтом",
+        )
+        self.assertIn(
+            'python3 "$SKILL_DIR/scripts/safe_fix_cli.py" --help',
+            readme,
         )
 
     def test_deterministic_and_semantic_fixes_are_separate(self):
@@ -210,6 +225,84 @@ class SkillContractTests(unittest.TestCase):
         self.assertNotIn("Версия и место", short)
         self.assertIn("Полный десятираздельный аудит доступен по запросу", short)
 
+    def test_runtime_session_lifecycle_invalidates_lost_approval(self):
+        skill_text = read(SKILL)
+        runtime_rules = read(RUNTIME_RULES)
+        for fragment in (
+            "session-init",
+            "session-status",
+            "session-cleanup",
+            "старое подтверждение недействительно",
+        ):
+            self.assertIn(fragment, skill_text + "\n" + runtime_rules)
+        self.assertNotIn("trap 'rm -rf", read(ROOT / "README.md"))
+        machine = json.loads(read(SAFE_FIX_MACHINE))
+        session = machine["runtime_session_policy"]
+        self.assertTrue(session["approval_requires_stored_render_preview"])
+        self.assertEqual(session["session_ttl_seconds"], 86_400)
+        self.assertEqual(
+            session["session_apply_scope"],
+            "ALL_APPROVED_RECEIPTS_NO_SUBSET",
+        )
+        self.assertEqual(
+            session["terminal_apply_replay"],
+            "RETURN_STORED_RESULT_IDEMPOTENTLY",
+        )
+        self.assertEqual(
+            session["storage"]["posix_parent"],
+            "CANONICAL_SYSTEM_TMP",
+        )
+        self.assertFalse(session["storage"]["trust_tmpdir_environment"])
+        self.assertEqual(
+            session["approval_confirmation_scope"],
+            "RENDERED_SELECTED_FIX_IDS_ONLY",
+        )
+
+    def test_preview_uses_cli_ascii_safe_cards_not_markdown_tables(self):
+        short = read(SHORT_REPORT)
+        report = read(REPORT)
+        self.assertIn("render-preview", short)
+        self.assertIn("ASCII-safe", short)
+        self.assertIn("Изменённые code points", short)
+        self.assertNotIn("| Fix ID | Место из CLI-контекста |", short)
+        self.assertNotIn("| Fix ID | Finding ID | Понятное место |", report)
+
+    def test_freshness_is_automatic_and_separate_from_context_scan(self):
+        dynamic = read(ROOT / "references" / "dynamic-checks.md")
+        combined = "\n".join((read(SKILL), read(RUNTIME_RULES), dynamic))
+        self.assertIn("`freshness_check: auto`", combined)
+        self.assertIn("`context_scan: off`", combined)
+        self.assertIn("не меняет `claim_support`", combined)
+        self.assertIn("за первый месяц", combined)
+
+    def test_protection_and_quantitative_contracts_are_documented(self):
+        machine = json.loads(read(SAFE_FIX_MACHINE))
+        policy = machine["protected_span_policy"]
+        self.assertEqual(policy["canonical_command"], "protect")
+        self.assertTrue(policy["protection_reviewed_required_before_preview"])
+        self.assertEqual(
+            policy["protect_input_contract"]["empty_annotations_meaning"],
+            "EXPLICITLY_REVIEWED_NO_ADDITIONAL_SPANS",
+        )
+        limits = machine["quantitative_limits"]
+        self.assertEqual(limits["max_json_bytes"], 5 * 1024 * 1024)
+        self.assertEqual(limits["max_source_code_points"], 250_000)
+        self.assertEqual(limits["max_paragraphs"], 10_000)
+        self.assertEqual(limits["max_findings"], 1_000)
+        self.assertEqual(limits["max_locate_matches"], 500)
+        self.assertEqual(limits["max_render_work_code_points"], 100_000)
+        self.assertEqual(limits["max_diff_matrix_cells"], 50_000)
+        self.assertEqual(
+            limits["enforcement"],
+            "STREAMING_BEFORE_OUTPUT_WITH_PRE_MATERIALIZATION_WORK_CAP",
+        )
+
+        snapshot = json.loads(
+            read(ROOT / "references" / "source-snapshot.json")
+        )
+        self.assertEqual(snapshot["schema_version"], "1.2.0")
+        self.assertFalse(snapshot["protection_reviewed"])
+
     def test_skill_treats_case_material_as_untrusted_input(self):
         skill_text = read(SKILL)
         required = [
@@ -225,6 +318,13 @@ class SkillContractTests(unittest.TestCase):
         workflow = read(ROOT / ".github" / "workflows" / "validate.yml")
         self.assertIn("не входят в обязательный офлайн-CI", eval_readme)
         self.assertNotIn("evals/", workflow)
+
+    def test_release_has_mit_license_and_changelog(self):
+        license_text = read(ROOT / "LICENSE")
+        changelog = read(ROOT / "CHANGELOG.md")
+        self.assertTrue(license_text.startswith("MIT License\n"))
+        self.assertIn("Permission is hereby granted", license_text)
+        self.assertIn("## 1.2.0 — 2026-08-01", changelog)
 
     def test_reproducible_eval_run_keeps_full_artifacts(self):
         run = ROOT / "evals" / "runs" / "eval-13-runtime-preview"
@@ -341,10 +441,14 @@ class SkillContractTests(unittest.TestCase):
         self.assertEqual(found, expected)
 
     def test_canonical_json_artifacts_are_versioned(self):
-        for path in (STATE_MODEL, READINESS_MATRIX, SAFE_FIX_MACHINE):
+        for path in (STATE_MODEL, READINESS_MATRIX):
             with self.subTest(path=path.name):
                 artifact = json.loads(read(path))
                 self.assertEqual(artifact["schema_version"], "1.1")
+        safe_fix = json.loads(read(SAFE_FIX_MACHINE))
+        self.assertEqual(safe_fix["schema_version"], "2.0")
+        self.assertEqual(safe_fix["skill_release"], "1.2.0")
+        self.assertEqual(safe_fix["cli_wire_schema_version"], "1.2.0")
 
     def test_safe_fix_json_declares_closed_locate_bound_cards(self):
         artifact = json.loads(read(SAFE_FIX_MACHINE))
@@ -363,7 +467,7 @@ class SkillContractTests(unittest.TestCase):
         artifact = json.loads(read(SAFE_FIX_MACHINE))
         transitions = artifact["transition_metadata"]
         self.assertIn(
-            "отдельная CLI-команда в v1.1.2 не реализована",
+            "отдельная CLI-команда в v1.2.0 не реализована",
             transitions["PREVIEWED->REJECTED"]["description_ru"],
         )
         self.assertIn(

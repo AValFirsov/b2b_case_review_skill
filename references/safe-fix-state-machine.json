@@ -1,5 +1,7 @@
 {
-  "schema_version": "1.1",
+  "schema_version": "2.0",
+  "skill_release": "1.2.0",
+  "cli_wire_schema_version": "1.2.0",
   "initial_status": "PROPOSED",
   "terminal_statuses": [
     "APPLIED",
@@ -37,20 +39,25 @@
       },
       {
         "id": "PREVIEW-02",
-        "label_ru": "Исходный и новый фрагменты показаны полностью",
-        "description_ru": "Предпросмотр содержит точные before и after, идентификатор правки, местоположение и класс безопасности."
+        "label_ru": "Предпросмотр показан безопасной карточкой CLI",
+        "description_ru": "Команда render-preview представила before, after и местоположение в ASCII-safe виде с длинами, изменёнными code points и флагами невидимых символов; сырой недоверенный текст не помещён в Markdown-таблицу."
       }
     ],
     "PREVIEWED->APPROVED": [
       {
         "id": "APPROVE-01",
         "label_ru": "Получено явное подтверждение пользователя",
-        "description_ru": "Пользователь явно подтвердил конкретный FIX-ID после предпросмотра; для редакторского класса отдельно подтвердил смысл правки."
+        "description_ru": "Пользователь явно подтвердил конкретный FIX-ID из selected_fix_ids сохранённого render-preview; для редакторского класса отдельно подтвердил смысл правки."
       },
       {
         "id": "APPROVE-02",
         "label_ru": "Предпросмотр не изменился",
         "description_ru": "ID, finding_id, source_version, locator, before, after, safety_class и eligibility совпадают с показанной пользователю карточкой."
+      },
+      {
+        "id": "APPROVE-03",
+        "label_ru": "Runtime-сессия активна",
+        "description_ru": "session-status подтвердил, что исходный preview receipt сохранён в той же активной сессии. Если сессия утрачена или истекла, прежнее подтверждение недействительно и требуется новый полный preview."
       }
     ],
     "PREVIEWED->REJECTED": [
@@ -109,7 +116,12 @@
       {
         "id": "APPLY-10",
         "label_ru": "Границы абзаца сохранены",
-        "description_ru": "В версии 1.1 after не добавляет и не удаляет границы абзацев; изменение количества абзацев требует новой проверки."
+        "description_ru": "В версии 1.2 after не добавляет и не удаляет границы абзацев; изменение количества абзацев требует новой проверки."
+      },
+      {
+        "id": "APPLY-11",
+        "label_ru": "Подтверждение связано с той же сессией",
+        "description_ru": "Approve и apply используют сохранённые неизменённые артефакты той же runtime-сессии; идентификатор и digest сессии совпадают с preview."
       }
     ],
     "APPROVED->STALE": [
@@ -142,6 +154,146 @@
         "label_ru": "Применение намеренно пропущено",
         "description_ru": "Пользователь или исполнитель явно исключил подтверждённую правку из текущего применения до изменения текста; причина пропуска обязательна."
       }
+    ]
+  },
+  "runtime_session_policy": {
+    "label_ru": "Жизненный цикл runtime-сессии",
+    "description_ru": "Сессия сохраняет неизменённые runtime-артефакты между предпросмотром и следующим сообщением пользователя и удаляется явной командой.",
+    "required_for_two_turn_apply": true,
+    "skill_workflow_mode": "SESSION_ONLY",
+    "stateless_cli_mode": "LEGACY_LIBRARY_NOT_ALLOWED_FOR_SKILL_APPLY",
+    "workflow": [
+      "SESSION_INIT",
+      "SNAPSHOT",
+      "LOCATE_PROTECTION_TARGETS",
+      "PROTECT",
+      "LOCATE_FIX_TARGETS",
+      "PREVIEW",
+      "RENDER_PREVIEW",
+      "WAIT_FOR_USER",
+      "SESSION_STATUS",
+      "APPROVE",
+      "APPLY",
+      "SESSION_CLEANUP",
+      "FULL_REVIEW"
+    ],
+    "shell_exit_cleanup_forbidden": true,
+    "approval_requires_active_session": true,
+    "approval_requires_stored_render_preview": true,
+    "approval_confirmation_scope": "RENDERED_SELECTED_FIX_IDS_ONLY",
+    "session_ttl_seconds": 86400,
+    "lost_session_id": "INVALIDATE_CONFIRMATION_AND_REPEAT_PREVIEW",
+    "lost_or_expired_session": "DELETE_SESSION_INVALIDATE_CONFIRMATION_AND_REPEAT_PREVIEW",
+    "session_apply_scope": "ALL_APPROVED_RECEIPTS_NO_SUBSET",
+    "terminal_apply_replay": "RETURN_STORED_RESULT_IDEMPOTENTLY",
+    "cleanup_events": [
+      "APPLY_COMPLETED",
+      "USER_REJECTED",
+      "USER_CANCELLED",
+      "TERMINAL_STALE",
+      "TERMINAL_CONFLICT"
+    ],
+    "storage": {
+      "scope": "DEDICATED_USER_ONLY_TEMP_ROOT",
+      "directory_mode": "0700",
+      "posix_parent": "CANONICAL_SYSTEM_TMP",
+      "trust_tmpdir_environment": false,
+      "forbidden_locations": [
+        "USER_WORKING_REPOSITORY",
+        "SKILL_DIRECTORY",
+        "SOURCE_DOCUMENT_DIRECTORY",
+        "GIT"
+      ]
+    }
+  },
+  "render_preview_policy": {
+    "label_ru": "Безопасное отображение предпросмотра",
+    "description_ru": "Критический предпросмотр формирует только CLI; модель не помещает сырой недоверенный текст в Markdown и не восстанавливает визуально похожие символы.",
+    "command": "render-preview",
+    "output_format": "ASCII_ESCAPED_JSON_V1",
+    "raw_untrusted_markdown_forbidden": true,
+    "required_card_fields": [
+      "fix_id",
+      "finding_id",
+      "safety_class",
+      "eligibility",
+      "location",
+      "before",
+      "after",
+      "preview_payload_digest",
+      "changed_code_points"
+    ],
+    "location_fields": [
+      "candidate_id",
+      "locate_binding_digest",
+      "paragraph_lead",
+      "context_before",
+      "exact",
+      "context_after"
+    ],
+    "safe_fragment_fields": [
+      "display_escaped",
+      "ascii_escaped",
+      "code_point_length",
+      "flagged_code_points"
+    ],
+    "flagged_unicode_categories": [
+      "BIDI_CONTROL",
+      "ZERO_WIDTH",
+      "NBSP",
+      "COMBINING",
+      "CONTROL"
+    ],
+    "readable_representation": "DISPLAY_ESCAPED",
+    "authoritative_representation": "ASCII_ESCAPED"
+  },
+  "quantitative_limits": {
+    "label_ru": "Количественные пределы runtime",
+    "error_code": "LIMIT_EXCEEDED",
+    "max_json_bytes": 5242880,
+    "max_source_code_points": 250000,
+    "max_paragraphs": 10000,
+    "max_before_code_points": 20000,
+    "max_after_code_points": 20000,
+    "max_fixes": 200,
+    "max_findings": 1000,
+    "max_receipts": 200,
+    "max_protected_spans": 2000,
+    "max_locate_matches": 500,
+    "max_result_code_points": 250000,
+    "max_render_work_code_points": 100000,
+    "max_diff_matrix_cells": 50000,
+    "after_expansion": {
+      "ratio": 4,
+      "allowance_code_points": 2048,
+      "formula": "min(max_after_code_points, max(ratio * len(before), len(before) + allowance_code_points))"
+    },
+    "enforcement": "STREAMING_BEFORE_OUTPUT_WITH_PRE_MATERIALIZATION_WORK_CAP",
+    "error_fields": [
+      "code",
+      "field",
+      "limit",
+      "actual",
+      "unit"
+    ]
+  },
+  "cli_wire_contract": {
+    "label_ru": "Версия JSON-интерфейса CLI",
+    "schema_version": "1.2.0",
+    "versioned_independently_from_artifact_schema": true,
+    "strict_json": true,
+    "additional_properties_default": false,
+    "commands": [
+      "session-init",
+      "session-status",
+      "session-cleanup",
+      "snapshot",
+      "locate",
+      "protect",
+      "preview",
+      "render-preview",
+      "approve",
+      "apply"
     ]
   },
   "source_fingerprint": {
@@ -242,8 +394,45 @@
   },
   "protected_span_policy": {
     "label_ru": "Контракт защищённых фрагментов",
-    "description_ru": "Перед предпросмотром вызывающая сторона обязана разметить прямые цитаты, бренды, компании, участников, код, технические идентификаторы и подтверждённые фактические значения на канонической LF-версии текста. Движок дополнительно защищает распознанные URL, прямые цитаты, вероятные названия, включая латинские и CamelCase-написания, и код.",
+    "description_ru": "Перед предпросмотром вызывающая сторона обязана разметить прямые цитаты, бренды, компании, участников, код, технические идентификаторы и подтверждённые фактические значения через CLI-команду protect. Движок дополнительно защищает распознанные URL, прямые цитаты, вероятные названия, включая латинские и CamelCase-написания, и код.",
     "caller_annotation_required": true,
+    "canonical_command": "protect",
+    "manual_offset_calculation_forbidden": true,
+    "protection_reviewed_required_before_preview": true,
+    "protection_reviewed_field": "source_snapshot.protection_reviewed",
+    "protection_reviewed_meaning": "Все известные вызывающей стороне защищённые фрагменты добавлены через protect либо пустой annotations явно подтвердил отсутствие дополнительных фрагментов.",
+    "protect_input_contract": {
+      "required_fields": [
+        "annotations"
+      ],
+      "session_mode_required_fields": [
+        "runtime_session_id"
+      ],
+      "session_mode_optional_fields": [
+        "source_snapshot"
+      ],
+      "stateless_required_fields": [
+        "source_snapshot"
+      ],
+      "stateless_protection_provenance": "CALLER_ASSERTED_NOT_SESSION_BOUND",
+      "empty_annotations_meaning": "EXPLICITLY_REVIEWED_NO_ADDITIONAL_SPANS",
+      "annotation_required_fields": [
+        "locator",
+        "locate_candidate_id",
+        "locate_binding_digest",
+        "kind"
+      ],
+      "binding": "EXACT_LOCATE_CANDIDATE",
+      "output": "CANONICAL_SNAPSHOT_WITH_PROTECTION_REVIEWED_TRUE"
+    },
+    "explicit_kinds": [
+      "BRAND",
+      "COMPANY",
+      "PARTICIPANT",
+      "DIRECT_QUOTE",
+      "CONFIRMED_QUANTITY",
+      "CODE_OR_IDENTIFIER"
+    ],
     "automatic_kinds": [
       "URL",
       "DIRECT_QUOTE",
@@ -266,8 +455,11 @@
     "description_ru": "Подтверждение и применение проверяют внутреннюю согласованность карточек предпросмотра по хешам payload, абсолютных диапазонов, границы утверждения, пользовательского контекста места, типа входа и манифеста защищённых фрагментов. Публичный SHA-256 обнаруживает случайную или непересчитанную подмену, но без доверенного внешнего хранилища не доказывает происхождение карточки и не защищает от вызывающего процесса, который пересчитал хеш.",
     "hash_algorithm": "SHA-256",
     "approval_input": "PREVIEW_RECEIPT_ONLY",
+    "session_approval_input": "STORED_PREVIEW_AND_RENDER_RECEIPTS",
+    "session_confirmed_ids_scope": "RENDERED_SELECTED_FIX_IDS_ONLY",
     "approval_confirmation": "EXPLICIT_FIX_ID_LIST",
     "application_input": "APPROVED_PREVIEW_RECEIPT_ONLY",
+    "session_application_input": "STORED_APPROVED_RECEIPT",
     "protected_manifest_reuse": "EXACT_DIGEST_MATCH",
     "display_context_source": "CLI_RESOLVED_SPAN",
     "display_context_receipt_binding": "EXACT_DIGEST_MATCH",
@@ -377,7 +569,7 @@
     },
     "REJECTED": {
       "label_ru": "Отклонена",
-      "description_ru": "Пользователь отклонил правку после предпросмотра. В v1.1.2 это состояние фиксируется в редакционном отчёте: отдельной CLI-команды reject пока нет."
+      "description_ru": "Пользователь отклонил правку после предпросмотра. В v1.2.0 это состояние фиксируется в редакционном отчёте: отдельной CLI-команды reject пока нет."
     },
     "STALE": {
       "label_ru": "Устарела",
@@ -389,7 +581,7 @@
     },
     "SKIPPED": {
       "label_ru": "Пропущена",
-      "description_ru": "Runtime может вернуть это состояние как автоматический per-fix outcome. Намеренный пользовательский skip с причиной остаётся формальным состоянием: отдельной CLI-команды для него в v1.1.2 нет."
+      "description_ru": "Runtime может вернуть это состояние как автоматический per-fix outcome. Намеренный пользовательский skip с причиной остаётся формальным состоянием: отдельной CLI-команды для него в v1.2.0 нет."
     }
   },
   "transition_metadata": {
@@ -403,7 +595,7 @@
     },
     "PREVIEWED->REJECTED": {
       "label_ru": "Отклонить правку",
-      "description_ru": "Формально зафиксировать явный отказ пользователя от показанной карточки; отдельная CLI-команда в v1.1.2 не реализована."
+      "description_ru": "Формально зафиксировать явный отказ пользователя от показанной карточки; отдельная CLI-команда в v1.2.0 не реализована."
     },
     "APPROVED->APPLIED": {
       "label_ru": "Применить правку",
@@ -419,7 +611,7 @@
     },
     "APPROVED->SKIPPED": {
       "label_ru": "Пропустить правку",
-      "description_ru": "Формально завершить карточку без изменения текста с обязательной причиной пропуска; намеренный skip не имеет отдельной CLI-команды в v1.1.2. Автоматический SKIPPED может вернуть apply."
+      "description_ru": "Формально завершить карточку без изменения текста с обязательной причиной пропуска; намеренный skip не имеет отдельной CLI-команды в v1.2.0. Автоматический SKIPPED может вернуть apply."
     }
   },
   "fix_card_contract": {
