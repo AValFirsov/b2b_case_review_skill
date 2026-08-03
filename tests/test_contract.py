@@ -69,12 +69,12 @@ class SkillContractTests(unittest.TestCase):
     def test_embedded_editorial_rules_are_preserved(self):
         rules = read(PUBLICATION_RULES)
         required_fragments = [
-            "PUB-01 | Реальное внедрение российской компании",
-            "формат «Иностранный опыт»",
+            "PUB-01 | Для иностранного опыта явно указаны формат, компания, страна и применимость для российского читателя",
+            "Иностранный кейс не отклоняется автоматически",
             "PUB-02 | Материал полезен принимающим решения представителям среднего или крупного бизнеса",
             "PUB-05 | Роли Сбера и партнёров описаны точно",
             "PUB-16 | Длина соответствует задаче; ориентир 4–8 тыс. знаков",
-            "PUB-19 | Тема и продуктовые приоритеты сверены с актуальным редакционным планом",
+            "PUB-19 | Соответствие темы и продуктовых приоритетов редакционному плану считается завершённым предусловием передачи материала редактором",
         ]
         for fragment in required_fragments:
             self.assertIn(fragment, rules)
@@ -103,9 +103,9 @@ class SkillContractTests(unittest.TestCase):
         }
         self.assertEqual(found, expected)
 
-    def test_v1_2_0_has_one_review_mode(self):
+    def test_v1_3_0_has_one_review_mode(self):
         spec_text = read(SPEC)
-        self.assertIn("Версия 1.2.0 имеет один режим — `review`.", spec_text)
+        self.assertIn("Версия 1.3.0 имеет один режим — `review`.", spec_text)
         self.assertNotRegex(spec_text, r"(?m)^###?\s+.*(?:quick-check|recheck)")
 
     def test_routine_review_has_a_small_mandatory_context(self):
@@ -324,7 +324,7 @@ class SkillContractTests(unittest.TestCase):
         changelog = read(ROOT / "CHANGELOG.md")
         self.assertTrue(license_text.startswith("MIT License\n"))
         self.assertIn("Permission is hereby granted", license_text)
-        self.assertIn("## 1.2.0 — 2026-08-01", changelog)
+        self.assertIn("## 1.3.0 — 2026-08-03", changelog)
 
     def test_reproducible_eval_run_keeps_full_artifacts(self):
         run = ROOT / "evals" / "runs" / "eval-13-runtime-preview"
@@ -444,10 +444,11 @@ class SkillContractTests(unittest.TestCase):
         for path in (STATE_MODEL, READINESS_MATRIX):
             with self.subTest(path=path.name):
                 artifact = json.loads(read(path))
-                self.assertEqual(artifact["schema_version"], "1.1")
+                self.assertEqual(artifact["schema_version"], "2.0")
+                self.assertEqual(artifact["skill_release"], "1.3.0")
         safe_fix = json.loads(read(SAFE_FIX_MACHINE))
         self.assertEqual(safe_fix["schema_version"], "2.0")
-        self.assertEqual(safe_fix["skill_release"], "1.2.0")
+        self.assertEqual(safe_fix["skill_release"], "1.3.0")
         self.assertEqual(safe_fix["cli_wire_schema_version"], "1.2.0")
 
     def test_safe_fix_json_declares_closed_locate_bound_cards(self):
@@ -543,11 +544,8 @@ class SkillContractTests(unittest.TestCase):
         self.assertIn("| **Итоговый балл** | **60** | **100** |", example)
         self.assertIn("| **Итого до округления** | **59,5** | **100** |", example)
         self.assertIn("### Расчёт по подкритериям", example)
-        self.assertIn("### Реестр обязательных согласований", example)
-        self.assertIn(
-            "Сведения о согласованиях не предоставлены.",
-            example,
-        )
+        self.assertNotIn("### Реестр обязательных согласований", example)
+        self.assertNotIn("Сведения о согласованиях", example)
         self.assertIn("### Рекомендации", example)
         self.assertNotIn("### Предложения", example)
         self.assertIn("# Приложение: полный десятираздельный аудит", example)
@@ -589,14 +587,14 @@ class SkillContractTests(unittest.TestCase):
         )
         self.assertIn("Для LANG-10 защищено название.", example)
         self.assertIn(
-            "Пять открытых вопросов ответственным",
+            "открытых вопросов ответственным: 3",
             example,
         )
         open_gates = re.findall(
             r"(?m)^\| GATE-\d+ \|.*\| Открыт \|.*\|$",
             example,
         )
-        self.assertEqual(len(open_gates), 5)
+        self.assertEqual(len(open_gates), 3)
         self.assertNotIn("HUMAN_GATE", example)
         self.assertNotIn("Связанные страницы российских продуктов", example)
 
@@ -613,7 +611,7 @@ class SkillContractTests(unittest.TestCase):
             "single_case_not_market_trend",
             "broken_public_link",
             "source_behind_auth",
-            "missing_approval_does_not_block_review",
+            "editor_handoff_needs_no_approval_check",
             "bare_claim_inside_case",
         }
         self.assertTrue(required.issubset(ids))
@@ -639,15 +637,7 @@ class SkillContractTests(unittest.TestCase):
                     "BLOCKED_BY_INPUT",
                 )
             self.assertIn(case["expected_content_status"], content_statuses)
-            self.assertIn(
-                case["expected_approval_status"],
-                {
-                    "CONFIRMED",
-                    "NOT_PROVIDED",
-                    "NOT_REQUIRED",
-                    "DECISION_REQUIRED",
-                },
-            )
+            self.assertNotIn("expected_approval_status", case)
             self.assertTrue(case["reason"])
 
         by_id = {case["id"]: case for case in cases}
@@ -660,10 +650,10 @@ class SkillContractTests(unittest.TestCase):
             "BLOCKED_BY_INPUT",
         )
         self.assertEqual(
-            by_id["missing_approval_does_not_block_review"][
-                "expected_approval_status"
+            by_id["editor_handoff_needs_no_approval_check"][
+                "expected_content_status"
             ],
-            "NOT_PROVIDED",
+            "READY",
         )
 
 

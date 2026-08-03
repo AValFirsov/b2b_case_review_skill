@@ -938,8 +938,8 @@ def load_state_machine(
 
     if schema_version != "2.0":
         raise ValidationError("State-machine schema_version must be 2.0")
-    if skill_release != "1.2.0":
-        raise ValidationError("State-machine skill_release must be 1.2.0")
+    if skill_release != "1.3.0":
+        raise ValidationError("State-machine skill_release must be 1.3.0")
     if cli_wire_schema_version != "1.2.0":
         raise ValidationError(
             "State-machine cli_wire_schema_version must be 1.2.0"

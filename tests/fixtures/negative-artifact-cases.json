@@ -73,30 +73,41 @@
     "expected_error": "content_status"
   },
   {
-    "id": "confirmed_with_open_blocking_gate",
+    "id": "ready_with_open_blocking_gate",
     "target": "audit",
     "operations": [
+      {
+        "op": "set",
+        "path": "findings.0.requires_human_decision",
+        "value": true
+      },
+      {
+        "op": "set",
+        "path": "findings.0.gate_ids",
+        "value": ["GATE-01"]
+      },
       {
         "op": "append",
         "path": "gates",
         "value": {
           "id": "GATE-01",
-          "question": "Подтверждено ли согласование?",
-          "owner": "CLIENT",
+          "reason": "SEMANTIC_CHOICE",
+          "question": "Какую из двух формулировок выбрать?",
+          "owner": "EDITOR",
           "status": "OPEN",
           "blocks_readiness": true,
-          "related_findings": [],
-          "required_confirmation": "Подтверждение клиента",
+          "related_findings": ["F-01"],
+          "required_confirmation": "Решение редактора",
           "resolution_note": null
         }
       },
       {
         "op": "set",
-        "path": "summary.approval_status",
-        "value": "CONFIRMED"
+        "path": "summary.editorial_readiness",
+        "value": "READY"
       }
     ],
-    "expected_error": "approval_status"
+    "expected_error": "summary.editorial_readiness mismatch"
   },
   {
     "id": "unknown_enum_code",
@@ -136,7 +147,7 @@
     "expected_error": "canonical decision rule"
   },
   {
-    "id": "confirmed_without_approval_inventory",
+    "id": "obsolete_summary_approval_status",
     "target": "audit",
     "operations": [
       {
@@ -145,7 +156,7 @@
         "value": "CONFIRMED"
       }
     ],
-    "expected_error": "summary.approval_status"
+    "expected_error": "summary.approval_status is obsolete"
   },
   {
     "id": "unauthorized_accepted_exception",
@@ -227,133 +238,52 @@
     "expected_error": "critical_input_unavailable is obsolete"
   },
   {
-    "id": "string_approvals_not_required",
+    "id": "obsolete_approvals_not_required",
     "target": "audit",
     "operations": [
       {
         "op": "set",
         "path": "user_declared_approvals_not_required",
-        "value": "false"
+        "value": false
       }
     ],
-    "expected_error": "user_declared_approvals_not_required must be boolean"
+    "expected_error": "audit.user_declared_approvals_not_required is obsolete"
   },
   {
-    "id": "confirmed_counters_without_approval_cards",
+    "id": "obsolete_approval_registry",
+    "target": "audit",
+    "operations": [
+      {
+        "op": "set",
+        "path": "approvals",
+        "value": []
+      }
+    ],
+    "expected_error": "audit.approvals is obsolete"
+  },
+  {
+    "id": "obsolete_mandatory_approvals_total",
     "target": "audit",
     "operations": [
       {
         "op": "set",
         "path": "mandatory_approvals_total",
         "value": 1
-      },
+      }
+    ],
+    "expected_error": "audit.mandatory_approvals_total is obsolete"
+  },
+  {
+    "id": "obsolete_mandatory_approvals_confirmed",
+    "target": "audit",
+    "operations": [
       {
         "op": "set",
         "path": "mandatory_approvals_confirmed",
         "value": 1
-      },
-      {
-        "op": "set",
-        "path": "summary.approval_status",
-        "value": "CONFIRMED"
-      },
-      {
-        "op": "set",
-        "path": "summary.editorial_readiness",
-        "value": "READY"
       }
     ],
-    "expected_error": "must equal approval card count"
-  },
-  {
-    "id": "string_approval_confirmation",
-    "target": "audit",
-    "operations": [
-      {
-        "op": "append",
-        "path": "approvals",
-        "value": {
-          "id": "APR-01",
-          "subject": "Результаты кейса",
-          "owner": "Клиент",
-          "basis": "Письмо клиента",
-          "confirmed": "false"
-        }
-      },
-      {
-        "op": "set",
-        "path": "mandatory_approvals_total",
-        "value": 1
-      }
-    ],
-    "expected_error": "approvals[0].confirmed must be boolean"
-  },
-  {
-    "id": "not_required_with_approval_registry",
-    "target": "audit",
-    "operations": [
-      {
-        "op": "set",
-        "path": "user_declared_approvals_not_required",
-        "value": true
-      },
-      {
-        "op": "append",
-        "path": "approvals",
-        "value": {
-          "id": "APR-01",
-          "subject": "Результаты кейса",
-          "owner": "Клиент",
-          "basis": "Письмо клиента",
-          "confirmed": false
-        }
-      },
-      {
-        "op": "set",
-        "path": "mandatory_approvals_total",
-        "value": 1
-      },
-      {
-        "op": "set",
-        "path": "summary.approval_status",
-        "value": "NOT_REQUIRED"
-      },
-      {
-        "op": "set",
-        "path": "summary.editorial_readiness",
-        "value": "READY"
-      }
-    ],
-    "expected_error": "contradicts a non-empty approval registry"
-  },
-  {
-    "id": "duplicate_approval_card_id",
-    "target": "audit",
-    "operations": [
-      {
-        "op": "append",
-        "path": "approvals",
-        "value": {
-          "id": "APR-01",
-          "subject": "Результаты кейса",
-          "owner": "Клиент",
-          "basis": "Письмо клиента",
-          "confirmed": false
-        }
-      },
-      {
-        "op": "append",
-        "path": "approvals",
-        "value": {
-          "id": "APR-01",
-          "subject": "Результаты кейса",
-          "owner": "Клиент",
-          "basis": "Письмо клиента",
-          "confirmed": false
-        }
-      }
-    ],
-    "expected_error": "duplicate approval ID"
+    "expected_error": "audit.mandatory_approvals_confirmed is obsolete"
   },
   {
     "id": "accepted_exception_with_client_gate",
@@ -389,6 +319,7 @@
         "path": "gates",
         "value": {
           "id": "GATE-01",
+          "reason": "CONTENT_EXCEPTION",
           "question": "Принять исключение?",
           "owner": "CLIENT",
           "status": "RESOLVED",
@@ -435,6 +366,7 @@
         "path": "gates",
         "value": {
           "id": "GATE-01",
+          "reason": "CONTENT_EXCEPTION",
           "question": "Принять исключение?",
           "owner": "EDITOR",
           "status": "RESOLVED",
@@ -481,6 +413,7 @@
         "path": "gates",
         "value": {
           "id": "GATE-01",
+          "reason": "CONTENT_EXCEPTION",
           "question": "",
           "owner": "EDITOR",
           "status": "RESOLVED",
@@ -527,6 +460,7 @@
         "path": "gates",
         "value": {
           "id": "GATE-01",
+          "reason": "CONTENT_EXCEPTION",
           "question": "Принять исключение?",
           "owner": "EDITOR",
           "status": "RESOLVED",
@@ -643,6 +577,7 @@
         "path": "gates",
         "value": {
           "id": "GATE-01",
+          "reason": "SEMANTIC_CHOICE",
           "question": "Можно ли закрыть вопрос?",
           "owner": "EDITOR",
           "status": "OPEN",
@@ -664,6 +599,7 @@
         "path": "gates",
         "value": {
           "id": "GATE-01",
+          "reason": "SEMANTIC_CHOICE",
           "question": "Можно ли закрыть вопрос?",
           "owner": "EDITOR",
           "status": "RESOLVED",
@@ -685,6 +621,7 @@
         "path": "gates",
         "value": {
           "id": "GATE-01",
+          "reason": "SEMANTIC_CHOICE",
           "question": "Можно ли закрыть вопрос?",
           "owner": "EDITOR",
           "status": "OPEN",
@@ -695,23 +632,5 @@
       }
     ],
     "expected_error": "OPEN gate requires resolution_note=null"
-  },
-  {
-    "id": "approval_without_basis",
-    "target": "audit",
-    "operations": [
-      {
-        "op": "append",
-        "path": "approvals",
-        "value": {
-          "id": "APR-01",
-          "subject": "Результаты кейса",
-          "owner": "Клиент",
-          "confirmed": true,
-          "basis": ""
-        }
-      }
-    ],
-    "expected_error": "approvals[0].basis must be a non-empty string"
   }
 ]

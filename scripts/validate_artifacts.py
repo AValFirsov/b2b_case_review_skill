@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the deterministic repository artifacts for b2b-case-review v1.2.0.
+"""Validate the deterministic repository artifacts for b2b-case-review v1.3.0.
 
 The validator deliberately covers only versioned repository artifacts and
 structured test fixtures. It does not claim to validate arbitrary free-form
@@ -75,6 +75,14 @@ REQUIRED_NAMESPACE_CODES: dict[str, set[str]] = {
     "finding_severity": {"BLOCKER", "IMPORTANT", "SUGGESTION"},
     "finding_resolution": {"OPEN", "RESOLVED", "ACCEPTED_EXCEPTION"},
     "gate_status": {"OPEN", "RESOLVED"},
+    "gate_reason": {
+        "MISSING_DATA",
+        "SEMANTIC_CHOICE",
+        "METHODOLOGY_CLARIFICATION",
+        "TERMINOLOGY_CHOICE",
+        "CONTENT_EXCEPTION",
+        "DYNAMIC_FACT_CHECK",
+    },
     "owner_type": {
         "AUTHOR",
         "EDITOR",
@@ -92,12 +100,6 @@ REQUIRED_NAMESPACE_CODES: dict[str, set[str]] = {
         "READY_WITH_NOTES",
         "REVISION_REQUIRED",
         "BLOCKED_BY_INPUT",
-    },
-    "approval_status": {
-        "NOT_PROVIDED",
-        "NOT_REQUIRED",
-        "CONFIRMED",
-        "DECISION_REQUIRED",
     },
     "editorial_readiness": {
         "READY",
@@ -164,7 +166,6 @@ REQUIRED_NAMESPACE_CODES: dict[str, set[str]] = {
         "TYPOGRAPHY",
         "TERMINOLOGY",
         "DYNAMIC_CONTEXT",
-        "APPROVALS",
         "INPUT_SECURITY",
     },
     "confidence_level": {"HIGH", "MEDIUM", "LOW"},
@@ -272,53 +273,6 @@ EXPECTED_CONTENT_RULES = [
         "condition": {"operator": "ALWAYS"},
     },
 ]
-EXPECTED_APPROVAL_RULES = [
-    {
-        "id": "APPROVAL-01",
-        "priority": 1,
-        "result": "DECISION_REQUIRED",
-        "condition": {
-            "field": "open_blocking_gates",
-            "operator": "GREATER_THAN",
-            "value": 0,
-        },
-    },
-    {
-        "id": "APPROVAL-02",
-        "priority": 2,
-        "result": "NOT_REQUIRED",
-        "condition": {
-            "field": "user_declared_approvals_not_required",
-            "operator": "EQUALS",
-            "value": True,
-        },
-    },
-    {
-        "id": "APPROVAL-03",
-        "priority": 3,
-        "result": "CONFIRMED",
-        "condition": {
-            "all": [
-                {
-                    "field": "mandatory_approvals_total",
-                    "operator": "GREATER_THAN",
-                    "value": 0,
-                },
-                {
-                    "left_field": "mandatory_approvals_confirmed",
-                    "operator": "EQUALS_FIELD",
-                    "right_field": "mandatory_approvals_total",
-                },
-            ]
-        },
-    },
-    {
-        "id": "APPROVAL-04",
-        "priority": 4,
-        "result": "NOT_PROVIDED",
-        "condition": {"operator": "ALWAYS"},
-    },
-]
 EXPECTED_SCORE_CATEGORIES = {
     "EVIDENCE": Decimal("40"),
     "ARCHITECTURE": Decimal("20"),
@@ -333,7 +287,6 @@ ID_PATTERNS = {
     "gates": re.compile(r"^GATE-(?=[0-9]*[1-9])[0-9]+$"),
     "safe_fixes": re.compile(r"^FIX-(?=[0-9]*[1-9])[0-9]+$"),
 }
-APPROVAL_ID_PATTERN = re.compile(r"^APR-(?=[0-9]*[1-9])[0-9]+$")
 RULE_ID_PATTERN = re.compile(r"^(?:CASE|PUB|TOV|LANG|TRUST)-\d+$")
 EXCEPTION_ALLOWED_RULE_IDS = {"PUB-16"}
 PROHIBITED_PLATFORM_PATTERNS = (
@@ -406,11 +359,23 @@ def validate_state_model(state_model: Mapping[str, Any]) -> None:
     """Validate namespaces, required codes, and Russian display metadata."""
 
     _require(
-        state_model.get("schema_version") == "1.1",
-        "state-model.schema_version must be 1.1",
+        state_model.get("schema_version") == "2.0",
+        "state-model.schema_version must be 2.0",
+    )
+    _require(
+        state_model.get("skill_release") == "1.3.0",
+        "state-model.skill_release must be 1.3.0",
     )
     namespaces = state_model.get("namespaces")
     _require(isinstance(namespaces, Mapping), "state-model.namespaces is missing")
+    actual_namespaces = set(namespaces)
+    expected_namespaces = set(REQUIRED_NAMESPACE_CODES)
+    _require(
+        actual_namespaces == expected_namespaces,
+        "state-model.namespaces must match the canonical schema exactly: "
+        f"unexpected={sorted(actual_namespaces - expected_namespaces)}, "
+        f"missing={sorted(expected_namespaces - actual_namespaces)}",
+    )
 
     for namespace, required_codes in REQUIRED_NAMESPACE_CODES.items():
         definition = namespaces.get(namespace)
@@ -426,6 +391,11 @@ def validate_state_model(state_model: Mapping[str, Any]) -> None:
         values = _namespace_values(state_model, namespace)
         missing = sorted(required_codes - set(values))
         _require(not missing, f"{namespace} is missing codes: {missing}")
+        unexpected = sorted(set(values) - required_codes)
+        _require(
+            not unexpected,
+            f"{namespace} has unexpected codes: {unexpected}",
+        )
         for code, entry in values.items():
             _require(
                 isinstance(entry, Mapping),
@@ -449,28 +419,28 @@ def validate_state_model(state_model: Mapping[str, Any]) -> None:
 
 def _matrix_values(
     readiness_matrix: Mapping[str, Any],
-) -> Mapping[str, Mapping[str, str]]:
+) -> Mapping[str, Mapping[bool, str]]:
     matrix = readiness_matrix.get("matrix")
     _require(
         isinstance(matrix, list),
         "editorial-readiness-matrix.matrix must be a list",
     )
-    lookup: dict[str, dict[str, str]] = {}
+    lookup: dict[str, dict[bool, str]] = {}
     for index, row in enumerate(matrix):
         _require(
             isinstance(row, Mapping),
             f"editorial-readiness-matrix.matrix[{index}] must be an object",
         )
         content_status = row.get("content_status")
-        approval_status = row.get("approval_status")
+        has_open_blocking_gate = row.get("has_open_blocking_gate")
         readiness = row.get("editorial_readiness")
         _require_text(
             content_status,
             f"matrix[{index}].content_status",
         )
-        _require_text(
-            approval_status,
-            f"matrix[{index}].approval_status",
+        _require(
+            isinstance(has_open_blocking_gate, bool),
+            f"matrix[{index}].has_open_blocking_gate must be boolean",
         )
         _require_text(
             readiness,
@@ -481,38 +451,40 @@ def _matrix_values(
             row.get("description_ru"),
             f"matrix[{index}].description_ru",
         )
-        approvals = lookup.setdefault(content_status, {})
+        gate_states = lookup.setdefault(content_status, {})
         _require(
-            approval_status not in approvals,
+            has_open_blocking_gate not in gate_states,
             "duplicate matrix combination: "
-            f"{content_status} x {approval_status}",
+            f"{content_status} x {has_open_blocking_gate}",
         )
-        approvals[approval_status] = readiness
+        gate_states[has_open_blocking_gate] = readiness
     return lookup
 
 
 def expected_editorial_readiness(
     content_status: str,
-    approval_status: str,
+    has_open_blocking_gate: bool,
 ) -> str:
     if content_status == "REVISION_REQUIRED":
         return "NOT_READY"
     if content_status == "BLOCKED_BY_INPUT":
         return "UNKNOWN"
-    if approval_status in {"CONFIRMED", "NOT_REQUIRED"}:
-        return "READY"
-    return "CONDITIONAL"
+    return "CONDITIONAL" if has_open_blocking_gate else "READY"
 
 
 def validate_readiness_matrix(
     readiness_matrix: Mapping[str, Any],
     state_model: Mapping[str, Any],
 ) -> None:
-    """Validate priority rules and all 4 x 4 readiness combinations."""
+    """Validate priority rules and all 4 x 2 readiness combinations."""
 
     _require(
-        readiness_matrix.get("schema_version") == "1.1",
-        "editorial-readiness-matrix.schema_version must be 1.1",
+        readiness_matrix.get("schema_version") == "2.0",
+        "editorial-readiness-matrix.schema_version must be 2.0",
+    )
+    _require(
+        readiness_matrix.get("skill_release") == "1.3.0",
+        "editorial-readiness-matrix.skill_release must be 1.3.0",
     )
     evaluation_policy = readiness_matrix.get("evaluation_policy")
     _require(
@@ -535,88 +507,86 @@ def validate_readiness_matrix(
     fields = input_contract.get("fields")
     _require(
         isinstance(fields, Mapping)
+        and set(fields)
+        == {"input_status", "mandatory_criteria_not_assessed", "gates"}
         and fields.get("input_status")
         == {"type": "ENUM", "namespace": "input_status"}
         and fields.get("mandatory_criteria_not_assessed")
-        == {"type": "NON_NEGATIVE_INTEGER"}
-        and fields.get("user_declared_approvals_not_required")
-        == {"type": "BOOLEAN"},
+        == {"type": "NON_NEGATIVE_INTEGER"},
         "readiness scalar input fields are incomplete",
     )
-    approval_field = fields.get("approvals")
+    gate_field = fields.get("gates")
     _require(
-        isinstance(approval_field, Mapping)
-        and approval_field.get("type") == "ARRAY"
-        and approval_field.get("item_required_fields")
-        == ["id", "subject", "owner", "confirmed", "basis"]
-        and approval_field.get("id_pattern") == APPROVAL_ID_PATTERN.pattern
-        and approval_field.get("non_empty_text_fields")
-        == ["subject", "owner", "basis"]
-        and approval_field.get("confirmed_type") == "BOOLEAN"
-        and approval_field.get("unique_by") == "id",
-        "readiness approval registry contract is incomplete",
+        isinstance(gate_field, Mapping)
+        and gate_field
+        == {
+            "type": "ARRAY",
+            "item_required_fields": [
+                "reason",
+                "status",
+                "blocks_readiness",
+            ],
+            "reason_namespace": "gate_reason",
+            "status_namespace": "gate_status",
+            "blocks_readiness_type": "BOOLEAN",
+        },
+        "readiness gate contract is incomplete",
     )
     _require(
         input_contract.get("derived_fields")
         == {
-            "mandatory_approvals_total": "COUNT(approvals)",
-            "mandatory_approvals_confirmed": (
-                "COUNT(approvals WHERE confirmed = true)"
-            ),
+            "has_open_blocking_gate": (
+                "EXISTS(gates WHERE status = OPEN AND "
+                "blocks_readiness = true)"
+            )
         },
-        "readiness derived approval fields are incomplete",
+        "readiness derived gate field is incomplete",
     )
     _require(
         input_contract.get("invariants")
         == [
-            "NOT_REQUIRED_REQUIRES_EMPTY_APPROVALS",
-            "CONFIRMED_REQUIRES_NON_EMPTY_APPROVALS",
-            "COUNTERS_EQUAL_DERIVED_FIELDS",
+            "HAS_OPEN_BLOCKING_GATE_IS_DERIVED_FROM_GATES",
+            "BLOCKING_GATE_REQUIRES_RELATED_FINDING",
         ],
         "readiness input invariants are incomplete",
     )
     content_codes = set(_namespace_values(state_model, "content_status"))
-    approval_codes = set(_namespace_values(state_model, "approval_status"))
     readiness_codes = set(
         _namespace_values(state_model, "editorial_readiness")
     )
     matrix = _matrix_values(readiness_matrix)
 
-    actual_pairs: set[tuple[str, str]] = set()
-    for content_status, approvals in matrix.items():
+    actual_pairs: set[tuple[str, bool]] = set()
+    for content_status, gate_states in matrix.items():
         _require(
             content_status in content_codes,
             f"matrix has unknown content_status: {content_status}",
         )
         _require(
-            isinstance(approvals, Mapping),
+            isinstance(gate_states, Mapping),
             f"matrix.{content_status} must be an object",
         )
-        for approval_status, readiness in approvals.items():
-            _require(
-                approval_status in approval_codes,
-                f"matrix has unknown approval_status: {approval_status}",
-            )
+        for has_open_blocking_gate, readiness in gate_states.items():
             _require(
                 readiness in readiness_codes,
                 f"matrix has unknown editorial_readiness: {readiness}",
             )
-            actual_pairs.add((content_status, approval_status))
+            actual_pairs.add((content_status, has_open_blocking_gate))
             expected = expected_editorial_readiness(
                 content_status,
-                approval_status,
+                has_open_blocking_gate,
             )
             _require(
                 readiness == expected,
                 "matrix mismatch for "
-                f"{content_status} x {approval_status}: "
+                f"{content_status} x {has_open_blocking_gate}: "
                 f"expected {expected}, got {readiness}",
             )
 
     expected_pairs = {
-        (content_status, approval_status)
+        (content_status, has_open_blocking_gate)
         for content_status in content_codes
-        for approval_status in approval_codes
+        for has_open_blocking_gate in (False, True)
     }
     missing = sorted(expected_pairs - actual_pairs)
     extra = sorted(actual_pairs - expected_pairs)
@@ -632,44 +602,29 @@ def validate_readiness_matrix(
         "priority_rules must be an object",
     )
     content_rules = priority_rules.get("content_status")
-    approval_rules = priority_rules.get("approval_status")
     _require(
-        isinstance(content_rules, list),
+        set(priority_rules) == {"content_status"}
+        and isinstance(content_rules, list),
         "content_status_precedence must be a list",
     )
+    location = "priority_rules.content_status"
     _require(
-        isinstance(approval_rules, list),
-        "approval_status_precedence must be a list",
+        len(content_rules) == len(EXPECTED_CONTENT_RULES),
+        f"{location} has the wrong number of rules",
     )
-    for actual_rules, expected_rules, location in (
-        (
-            content_rules,
-            EXPECTED_CONTENT_RULES,
-            "priority_rules.content_status",
-        ),
-        (
-            approval_rules,
-            EXPECTED_APPROVAL_RULES,
-            "priority_rules.approval_status",
-        ),
+    for index, (actual, expected) in enumerate(
+        zip(content_rules, EXPECTED_CONTENT_RULES)
     ):
         _require(
-            len(actual_rules) == len(expected_rules),
-            f"{location} has the wrong number of rules",
+            isinstance(actual, Mapping),
+            f"{location}[{index}] must be an object",
         )
-        for index, (actual, expected) in enumerate(
-            zip(actual_rules, expected_rules)
-        ):
+        for key in ("id", "priority", "result", "condition"):
             _require(
-                isinstance(actual, Mapping),
-                f"{location}[{index}] must be an object",
+                actual.get(key) == expected[key],
+                f"{location}[{index}].{key} does not match the "
+                "canonical decision rule",
             )
-            for key in ("id", "priority", "result", "condition"):
-                _require(
-                    actual.get(key) == expected[key],
-                    f"{location}[{index}].{key} does not match the "
-                    "canonical decision rule",
-                )
 
 
 def validate_safe_fix_machine(
@@ -683,7 +638,7 @@ def validate_safe_fix_machine(
         "safe-fix-state-machine.schema_version must be 2.0",
     )
     _require(
-        state_machine.get("skill_release") == "1.2.0"
+        state_machine.get("skill_release") == "1.3.0"
         and state_machine.get("cli_wire_schema_version") == "1.2.0",
         "safe-fix release and CLI wire versions are incomplete",
     )
@@ -1282,36 +1237,18 @@ def determine_content_status(
     return "READY"
 
 
-def determine_approval_status(
-    gates: Sequence[Mapping[str, Any]],
-    *,
-    user_declared_approvals_not_required: bool,
-    approvals: Sequence[Mapping[str, Any]],
-) -> str:
-    if any(
-        gate.get("status") == "OPEN" and gate.get("blocks_readiness") is True
-        for gate in gates
-    ):
-        return "DECISION_REQUIRED"
-    if user_declared_approvals_not_required:
-        return "NOT_REQUIRED"
-    if approvals and all(approval.get("confirmed") is True for approval in approvals):
-        return "CONFIRMED"
-    return "NOT_PROVIDED"
-
-
 def matrix_readiness(
     readiness_matrix: Mapping[str, Any],
     content_status: str,
-    approval_status: str,
+    has_open_blocking_gate: bool,
 ) -> str:
     matrix = _matrix_values(readiness_matrix)
     try:
-        return matrix[content_status][approval_status]
+        return matrix[content_status][has_open_blocking_gate]
     except KeyError as error:
         raise ArtifactValidationError(
             "matrix does not cover "
-            f"{content_status} x {approval_status}"
+            f"{content_status} x {has_open_blocking_gate}"
         ) from error
 
 
@@ -1391,8 +1328,12 @@ def validate_audit_fixture(
     """Validate an internal structured fixture, not a required user artifact."""
 
     _require(
-        audit.get("schema_version") == "1.1",
-        "audit.schema_version must be 1.1",
+        audit.get("schema_version") == "2.0",
+        "audit.schema_version must be 2.0",
+    )
+    _require(
+        audit.get("skill_release") == "1.3.0",
+        "audit.skill_release must be 1.3.0",
     )
     for legacy_field in (
         "critical_input_unavailable",
@@ -1402,6 +1343,17 @@ def validate_audit_fixture(
             legacy_field not in audit,
             f"audit.{legacy_field} is obsolete; use input_status and "
             "mandatory_criteria_not_assessed",
+        )
+    for legacy_field in (
+        "user_declared_approvals_not_required",
+        "approvals",
+        "mandatory_approvals_total",
+        "mandatory_approvals_confirmed",
+    ):
+        _require(
+            legacy_field not in audit,
+            f"audit.{legacy_field} is obsolete; editorial approvals are "
+            "an input precondition",
         )
     input_status = audit.get("input_status")
     validate_known_code(
@@ -1608,10 +1560,53 @@ def validate_audit_fixture(
 
     for index, gate in enumerate(gates):
         location = f"gates[{index}]"
+        validate_known_code(
+            state_model,
+            "gate_reason",
+            gate.get("reason"),
+            f"{location}.reason",
+        )
         _require_text(gate.get("question"), f"{location}.question")
         _require_text(
             gate.get("required_confirmation"),
             f"{location}.required_confirmation",
+        )
+        gate_text = " ".join(
+            str(gate.get(field) or "")
+            for field in (
+                "question",
+                "required_confirmation",
+                "resolution_note",
+            )
+        )
+        editorial_approval_pattern = re.compile(
+            r"(?:"
+            r"согласован\w*\s+(?:клиент\w*|юрист\w*|редакц\w*|"
+            r"публикац\w*|цитат\w*|упоминан\w*)|"
+            r"(?:клиентск\w*|юридическ\w*|организацион\w*|"
+            r"редакцион\w*)\s+согласован\w*|"
+            r"(?:разрешен\w*|одобрен\w*|допуск\w*|добро|"
+            r"возражен\w*|согласи\w*|утвержден\w*)"
+            r"[^.!?\n]{0,100}(?:публикац\w*|размещен\w*|"
+            r"выпуск\w*|выход\w*)|"
+            r"(?:публикац\w*|размещен\w*|выпуск\w*|выход\w*)"
+            r"[^.!?\n]{0,100}(?:согласован\w*|разрешен\w*|"
+            r"одобрен\w*|допуск\w*|добро|возражен\w*|"
+            r"согласи\w*|утвержден\w*)|"
+            r"можно\s+ли\s+(?:публиковат\w*|размещат\w*|"
+            r"выпускат\w*)|"
+            r"готов\w*\s+ли[^.!?\n]{0,100}(?:публиковат\w*|"
+            r"размещат\w*|выпускат\w*|выход\w*)|"
+            r"(?:публиковат\w*|размещат\w*|выпускат\w*|выход\w*)"
+            r"[^.!?\n]{0,100}готов\w*\s+ли|"
+            r"редакцион\w*\s+план\w*"
+            r")",
+            re.IGNORECASE,
+        )
+        _require(
+            editorial_approval_pattern.search(gate_text) is None,
+            f"{location} cannot represent a prepublication approval or "
+            "editorial-plan check",
         )
         validate_known_code(
             state_model,
@@ -1634,6 +1629,12 @@ def validate_audit_fixture(
             finding_ids,
             "finding",
             f"{location}.related_findings",
+        )
+        _require(
+            gate.get("blocks_readiness") is False
+            or bool(gate.get("related_findings")),
+            f"{location}: a blocking content gate requires at least one "
+            "related finding",
         )
         for finding_id in gate.get("related_findings"):
             _require(
@@ -1807,107 +1808,26 @@ def validate_audit_fixture(
         input_status=input_status,
         mandatory_criteria_not_assessed=mandatory_criteria_not_assessed,
     )
-    user_declared_approvals_not_required = audit.get(
-        "user_declared_approvals_not_required"
-    )
-    _require(
-        isinstance(user_declared_approvals_not_required, bool),
-        "audit.user_declared_approvals_not_required must be boolean",
-    )
-    approvals = audit.get("approvals")
-    _require(isinstance(approvals, list), "audit.approvals must be a list")
-    approval_ids: list[str] = []
-    for index, approval in enumerate(approvals):
-        location = f"approvals[{index}]"
-        _require(isinstance(approval, Mapping), f"{location} must be an object")
-        approval_id = approval.get("id")
-        _require_text(approval_id, f"{location}.id")
-        _require(
-            APPROVAL_ID_PATTERN.fullmatch(approval_id) is not None,
-            f"{location}.id has an invalid format: {approval_id}",
-        )
-        approval_ids.append(approval_id)
-        for field in ("subject", "owner", "basis"):
-            _require_text(
-                approval.get(field),
-                f"{location}.{field}",
-            )
-        _require(
-            isinstance(approval.get("confirmed"), bool),
-            f"{location}.confirmed must be boolean",
-        )
-    duplicate_approval_ids = sorted(
-        {
-            approval_id
-            for approval_id in approval_ids
-            if approval_ids.count(approval_id) > 1
-        }
-    )
-    _require(
-        not duplicate_approval_ids,
-        f"duplicate approval ID: {duplicate_approval_ids}",
-    )
-    mandatory_approvals_total = audit.get("mandatory_approvals_total")
-    mandatory_approvals_confirmed = audit.get(
-        "mandatory_approvals_confirmed"
-    )
-    for field, value in (
-        ("mandatory_approvals_total", mandatory_approvals_total),
-        ("mandatory_approvals_confirmed", mandatory_approvals_confirmed),
-    ):
-        _require(
-            isinstance(value, int) and not isinstance(value, bool) and value >= 0,
-            f"audit.{field} must be a non-negative integer",
-        )
-    _require(
-        mandatory_approvals_confirmed <= mandatory_approvals_total,
-        "mandatory_approvals_confirmed cannot exceed total",
-    )
-    _require(
-        mandatory_approvals_total == len(approvals),
-        "mandatory_approvals_total must equal approval card count",
-    )
-    confirmed_approval_count = sum(
-        approval.get("confirmed") is True for approval in approvals
-    )
-    _require(
-        mandatory_approvals_confirmed == confirmed_approval_count,
-        "mandatory_approvals_confirmed must equal confirmed approval "
-        "card count",
-    )
-    _require(
-        not user_declared_approvals_not_required
-        or (
-            not approvals
-            and mandatory_approvals_total == 0
-            and mandatory_approvals_confirmed == 0
-        ),
-        "user_declared_approvals_not_required contradicts a non-empty "
-        "approval registry",
-    )
-    expected_approval = determine_approval_status(
-        gates,
-        user_declared_approvals_not_required=(
-            user_declared_approvals_not_required
-        ),
-        approvals=approvals,
+    has_open_blocking_gate = any(
+        gate.get("status") == "OPEN" and gate.get("blocks_readiness") is True
+        for gate in gates
     )
     expected_readiness = matrix_readiness(
         readiness_matrix,
         expected_content,
-        expected_approval,
+        has_open_blocking_gate,
     )
     summary = audit.get("summary")
     _require(isinstance(summary, Mapping), "audit.summary is missing")
     _require(
+        "approval_status" not in summary,
+        "summary.approval_status is obsolete; editorial approvals are an "
+        "input precondition",
+    )
+    _require(
         summary.get("content_status") == expected_content,
         "summary.content_status mismatch: "
         f"expected {expected_content}, got {summary.get('content_status')}",
-    )
-    _require(
-        summary.get("approval_status") == expected_approval,
-        "summary.approval_status mismatch: "
-        f"expected {expected_approval}, got {summary.get('approval_status')}",
     )
     _require(
         summary.get("editorial_readiness") == expected_readiness,
@@ -2045,10 +1965,6 @@ def validate_report_structure(text: str, location: str) -> None:
         "### Реестр источников" in text,
         f"{location} must contain the source registry",
     )
-    _require(
-        "### Реестр обязательных согласований" in text,
-        f"{location} must contain the approval registry",
-    )
 
 
 def validate_no_raw_user_enums(
@@ -2066,7 +1982,6 @@ def validate_no_raw_user_enums(
         "gate_status",
         "owner_type",
         "content_status",
-        "approval_status",
         "editorial_readiness",
         "criterion_state",
         "score_status",
